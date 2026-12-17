@@ -88,6 +88,8 @@ worker.lock
 *.avi
 *.m3u
 *.m3u8
+*.lrc
+*.lyrics.txt
 *.info.json
 *.part
 *.ytdl
@@ -114,3 +116,27 @@ worker.lock
 .fseventsd/
 Thumbs.db
 Desktop.ini
+
+# Rust build output (keep Cargo.lock and all source/fixtures tracked)
+target/
+
+# Generated offline replay tools and disposable profiles
+/rust/fixtures/tools/
+/rust/fixtures/runtime/
+/rust/fixtures/bin/
+/rust/audit.jsonl
+
+# Development-only files kept on the development branch
+/.github/
+/docs/
+/scripts/
+/rust/app-cases/
+/rust/fixtures/
+/rust/research/
+/rust/DECISIONS.md
+/rust/GLOSSARY.md
+/rust/MAP.md
+/rust/*/tests/
+/rust/*/examples/
+/rust/*/proof/
+/rust/*/proof.md
