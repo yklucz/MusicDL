@@ -59,4 +59,18 @@ musicdl update
 
 MusicDL downloads the latest stable build from [GitHub Releases](https://github.com/yklucz/MusicDL/releases/latest). Your settings, downloads, library, and queue stay in place. If you previously built MusicDL from source, run the installation command above once to switch to release updates.
 
-To uninstall, close MusicDL and remove its command from `~/.local/bin` or `%USERPROFILE%\AppData\Local\MusicDL\bin`. The installed app and isolated tools are in `~/.local/share/musicdl` on macOS and Linux, or `%LOCALAPPDATA%\MusicDL\release` on Windows. You can remove that install directory separately. Keep your MusicDL settings and music folders to retain your data.
+## Uninstall
+
+Close any open MusicDL sessions. Run this on Windows, macOS, or Linux:
+
+```sh
+musicdl uninstall
+```
+
+MusicDL asks if you also want to delete your settings, queue, history, playlist records, and verified downloads. Confirm to delete them, or decline to remove the app and keep your data. In a noninteractive terminal, plain uninstall removes the app and keeps your data.
+
+```sh
+musicdl uninstall --purge
+```
+
+Use `--purge` when you want the uninstall to proceed only after you confirm data deletion. Declining or running it without an interactive terminal cancels the uninstall. Only unchanged audio with a matching download record is removed. Imported, edited, and untracked files, exported playlists, and system tools such as FFmpeg stay in place. On Windows, give the cleanup process a moment to finish after the command exits.
