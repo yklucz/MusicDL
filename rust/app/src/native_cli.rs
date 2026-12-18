@@ -788,7 +788,8 @@ async fn dispatch(
                 json(&media_checks)?;
             } else {
                 print(&format!(
-                    "MusicDL 1.0.0 · Rust · {}/{}",
+                    "MusicDL {} · Rust · {}/{}",
+                    env!("CARGO_PKG_VERSION"),
                     std::env::consts::OS,
                     std::env::consts::ARCH
                 ))?;

@@ -35,6 +35,7 @@ test "$(launch --version | tr -d '\r')" = "$version"
 launch update --help
 doctor="$(launch doctor)"
 printf '%s\n' "$doctor"
+grep -F "MusicDL $version" <<< "$doctor"
 pinned="$(sed -n 's/^const YTDLP: &str = "\([^"]*\)";$/\1/p' rust/musicdl-setup/src/install.rs)"
 test -n "$pinned"
 grep -F "ytdlp: $pinned" <<< "$doctor"
