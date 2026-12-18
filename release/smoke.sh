@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+binary="$1"
+stage="$(mktemp -d)"
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/profile"
+export MUSICDL_SKIP_PATH=1
+if [[ "$binary" == *.exe ]]; then
+  export LOCALAPPDATA="$(cygpath -w "$stage/appdata")"
+  export MUSICDL_HOME="$(cygpath -w "$stage/profile")"
+  export MUSICDL_BIN_DIR="$(cygpath -w "$stage/bin")"
+  launcher="$stage/bin/musicdl.cmd"
+  current="$stage/appdata/MusicDL/release/.tools/musicdl/current"
+  launch() { MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$launcher")" "$@"; }
+else
+  export HOME="$stage/home"
+  mkdir "$HOME"
+  export MUSICDL_HOME="$stage/profile"
+  export MUSICDL_BIN_DIR="$stage/bin"
+  launcher="$stage/bin/musicdl"
+  current="$HOME/.local/share/musicdl/.tools/musicdl/current"
+  launch() { "$launcher" "$@"; }
+fi
+ffmpeg -version
+ffprobe -version
+version="$("$binary" --version | tr -d '\r')"
+"$binary" setup --release --no-system
+test "$(launch --version | tr -d '\r')" = "$version"
+launch config set concurrency 2
+cp "$stage/profile/config.json" "$stage/before.json"
+"$binary" setup --release --no-system
+cmp "$stage/before.json" "$stage/profile/config.json"
+test "$(tr -d '\r\n' < "$current")" = "$version"
+test "$(launch --version | tr -d '\r')" = "$version"
+launch update --help
+launch doctor

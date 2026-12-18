@@ -16,12 +16,31 @@ const DENO: &str = "2.9.8";
 const PYTHON: &str = "3.13";
 const YTDLP: &str = "2026.12.06";
 
-pub fn run(options: Options) -> Result<Summary> {
-    let mut context = Context::new(options)?;
-    if !context.options.root.join("rust/app/Cargo.toml").is_file() {
+pub(crate) fn toolset() -> String {
+    format!("tools-{UV}-{DENO}-{PYTHON}-{YTDLP}")
+}
+
+pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary> {
+    let mut context = Context::new(options, release)?;
+    if context.release.is_none() && !context.options.root.join("rust/app/Cargo.toml").is_file() {
         return Err(fail("Supply the root of a MusicDL checkout."));
     }
     println!("MusicDL setup for {}/{}", context.platform, context.arch);
+    let _installation_lock = if context.release.is_some() && !context.readonly() {
+        let base = context.options.root.join(".tools");
+        require_owned_directory(&base)?;
+        let lock = base.join("install.lock");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        file.try_lock()
+            .map_err(|error| fail(format!("Cannot lock MusicDL installation: {error}")))?;
+        Some(file)
+    } else {
+        None
+    };
     if !context.readonly() {
         launcher::preflight(&context)?;
         require_owned_directory(&context.tools())?;

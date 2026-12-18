@@ -94,6 +94,7 @@ pub struct Dashboard {
     pub(crate) modal: Option<PromptRequest>,
     pub(crate) metadata: Option<MetadataProgress>,
     pub(crate) message: String,
+    pub(crate) update: Option<String>,
     pub(crate) busy: bool,
     pub(crate) snapshot: Snapshot,
     pub(crate) broker: Arc<PromptBroker>,
@@ -135,6 +136,7 @@ impl Dashboard {
             modal: None,
             metadata: None,
             message: String::new(),
+            update: None,
             busy: false,
             snapshot: Snapshot {
                 settings,
@@ -326,6 +328,7 @@ impl Dashboard {
                 }
             }
             UiEvent::Note(message) => self.message = message,
+            UiEvent::Update(version) => self.update = version,
             UiEvent::Metadata(progress) => self.metadata = progress,
             UiEvent::Refresh => self.refresh(),
             UiEvent::QueueAction(result) => {
@@ -1336,11 +1339,23 @@ async fn library_action(
     Ok(())
 }
 
-pub async fn launch_dashboard(app: Arc<MusicDL>, initial_tab: Tab) -> Result<()> {
+pub async fn launch_dashboard(
+    app: Arc<MusicDL>,
+    initial_tab: Tab,
+    update: impl std::future::Future<Output = Option<String>> + Send + 'static,
+) -> Result<()> {
     let (_guard, mut terminal) = TerminalGuard::enter()?;
     let mut dashboard = Dashboard::new(app.clone(), initial_tab)?;
     dashboard.artwork.detect_ghostty();
     dashboard.refresh();
+    let cancel = app.operations.clone();
+    dashboard.tasks.spawn(async move {
+        let version = tokio::select! {
+            _ = cancel.cancelled() => None,
+            version = update => version,
+        };
+        UiEvent::Update(version)
+    });
     let manager = app.manager.clone();
     dashboard.tasks.spawn(async move {
         if let Err(error) = manager.start().await {

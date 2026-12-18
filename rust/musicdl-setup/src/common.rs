@@ -57,9 +57,10 @@ pub(crate) struct Context {
     pub path: OsString,
     pub platform: &'static str,
     pub arch: String,
+    pub release: Option<semver::Version>,
 }
 impl Context {
-    pub fn new(mut options: Options) -> Result<Self> {
+    pub fn new(mut options: Options, release: Option<semver::Version>) -> Result<Self> {
         options.root = normal_path(fs::canonicalize(options.root)?);
         valid_path(&options.root)?;
         let home = home_dir()?;
@@ -79,16 +80,14 @@ impl Context {
             });
         let bin = expand_path(bin)?;
         valid_path(&bin)?;
+        let tools = tools_path(&options.root, release.is_some());
         let mut paths = vec![
-            options.root.join(".tools/deno"),
-            options
-                .root
-                .join(".tools/ytdlp")
-                .join(if platform == "windows" {
-                    "Scripts"
-                } else {
-                    "bin"
-                }),
+            tools.join("deno"),
+            tools.join("ytdlp").join(if platform == "windows" {
+                "Scripts"
+            } else {
+                "bin"
+            }),
         ];
         if platform == "macos" {
             paths.extend([
@@ -107,13 +106,17 @@ impl Context {
             path,
             platform,
             arch,
+            release,
         })
     }
     pub fn readonly(&self) -> bool {
         self.options.check || self.options.dry_run
     }
     pub fn tools(&self) -> PathBuf {
-        self.options.root.join(".tools")
+        tools_path(&self.options.root, self.release.is_some())
+    }
+    pub fn managed(&self) -> PathBuf {
+        self.options.root.join(".tools/musicdl")
     }
     pub fn python_bin(&self) -> PathBuf {
         self.tools()
@@ -194,7 +197,16 @@ impl Context {
     }
 }
 
-fn normal_path(path: PathBuf) -> PathBuf {
+fn tools_path(root: &Path, release: bool) -> PathBuf {
+    let tools = root.join(".tools");
+    if release {
+        tools.join(crate::install::toolset())
+    } else {
+        tools
+    }
+}
+
+pub(crate) fn normal_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();
@@ -207,7 +219,7 @@ fn normal_path(path: PathBuf) -> PathBuf {
     }
     path
 }
-fn native_arch(platform: &str) -> Result<String> {
+pub(crate) fn native_arch(platform: &str) -> Result<String> {
     let compiled = std::env::consts::ARCH;
     let native = if platform == "windows" {
         std::env::var("PROCESSOR_ARCHITEW6432")

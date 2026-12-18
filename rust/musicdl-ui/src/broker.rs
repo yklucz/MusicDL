@@ -15,6 +15,7 @@ pub struct PromptRequest {
 pub(crate) enum UiEvent {
     Prompt(PromptRequest),
     Note(String),
+    Update(Option<String>),
     Metadata(Option<MetadataProgress>),
     Refresh,
     QueueAction(Result<String>),
