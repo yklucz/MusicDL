@@ -117,6 +117,8 @@ pub fn cli() -> Command {
             .subcommand(command("path")).subcommand(command("set").arg(positional("key", true)).arg(positional("value", true))))
         .subcommand(command("doctor").about("Check official tools, encoders and Deno").arg(flag("json")))
         .subcommand(command("update").about("Install the latest stable MusicDL release"))
+        .subcommand(command("uninstall").about("Remove the managed MusicDL installation")
+            .arg(flag("purge").help("Require confirmation to delete MusicDL data and uninstall")))
         .subcommand(command("setup").about("Install/check the isolated media tools and register MusicDL")
             .arg(flag("check")).arg(flag("dry-run")).arg(flag("no-system"))
             .arg(flag("release").conflicts_with("root")).arg(value("root")))
@@ -245,6 +247,10 @@ pub async fn run_with(argv: Vec<OsString>, factory: AppFactory) -> u8 {
         Some(("update", _)) => {
             Some(musicdl_setup::release::update(env!("CARGO_PKG_VERSION")).await)
         }
+        Some(("uninstall", options)) => Some(
+            musicdl_setup::uninstall::run(env!("CARGO_PKG_VERSION"), options.get_flag("purge"))
+                .await,
+        ),
         _ => None,
     };
     if let Some(result) = maintenance {
@@ -256,6 +262,13 @@ pub async fn run_with(argv: Vec<OsString>, factory: AppFactory) -> u8 {
             }
         };
     }
+    let _installation = match musicdl_setup::release::session_lock(env!("CARGO_PKG_VERSION")) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("MusicDL: {}", redact(&error.message));
+            return 1;
+        }
+    };
     let app = match factory() {
         Ok(app) => app,
         Err(error) => {
@@ -476,6 +489,7 @@ fn legacy_parent_options(argv: Vec<OsString>) -> std::result::Result<Vec<OsStrin
             "doctor",
             "setup",
             "update",
+            "uninstall",
             "help",
         ];
         let sub = remaining.get(1).and_then(|word| word.to_str());

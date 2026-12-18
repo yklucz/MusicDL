@@ -30,6 +30,19 @@ fn marker(context: &Context) -> Result<String> {
     ))
 }
 
+pub(crate) fn uninstall_launcher(context: &Context) -> Result<PathBuf> {
+    let path = command_path(context);
+    let expected = marker(context)?;
+    if !read_owned_file(&path)?.is_some_and(|content| content.lines().any(|line| line == expected))
+        || read_owned_file(&context.managed().join("owner.json"))? != Some(owner(context)?)
+    {
+        return Err(fail(
+            "Cannot verify ownership of the MusicDL release and launcher.",
+        ));
+    }
+    Ok(path)
+}
+
 fn owns_previous_checkout(context: &Context, content: &str) -> bool {
     if context.release.is_none() {
         return false;
@@ -242,15 +255,64 @@ fn stable_launcher(context: &Context) -> Result<String> {
     if context.platform == "windows" {
         let current = text(&current)?.replace('%', "%%");
         let bin = text(&bin)?.replace('%', "%%");
+        let command_dir = text(&context.bin)?.replace('%', "%%");
         return Ok(format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nfindstr /r /x \"[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\" \"{current}\" >nul || goto unreadable\r\nset /p \"_MUSICDL_RELEASE=\"<\"{current}\"\r\n\"{bin}\\launch-%_MUSICDL_RELEASE%.cmd\" %*\r\n:unreadable\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b 1\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nfindstr /r /x \"[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\" \"{current}\" >nul || goto unreadable\r\nset /p \"_MUSICDL_RELEASE=\"<\"{current}\"\r\nset \"MUSICDL_BIN_DIR={command_dir}\"\r\n\"{bin}\\launch-%_MUSICDL_RELEASE%.cmd\" %*\r\n:unreadable\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b 1\r\n"
         ));
     }
     let current = sh_quote(text(&current)?);
     let bin = sh_quote(text(&bin)?);
+    let command_dir = sh_quote(text(&context.bin)?);
     Ok(format!(
-        "#!/bin/sh\n{marker}\nIFS= read -r release < {current} || exit 1\ncase \"$release\" in ''|*[!0-9.]*) exit 1;; esac\nexec {bin}/\"launch-$release.sh\" \"$@\"\n"
+        "#!/bin/sh\n{marker}\nIFS= read -r release < {current} || exit 1\ncase \"$release\" in ''|*[!0-9.]*) exit 1;; esac\nexport MUSICDL_BIN_DIR={command_dir}\nexec {bin}/\"launch-$release.sh\" \"$@\"\n"
     ))
+}
+
+#[cfg(unix)]
+pub(crate) fn remove_shell_registration(context: &Context) -> Result<()> {
+    for name in [
+        ".zshrc",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".config/fish/conf.d/musicdl.fish",
+    ] {
+        let path = context.home.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|entry| !entry.is_file()) {
+            continue;
+        }
+        let Some(existing) = read_owned_file(&path)? else {
+            continue;
+        };
+        if let Some(updated) = remove_profile(&existing, &context.bin)? {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+            atomic_write(&path, updated.as_bytes(), mode)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn remove_profile(old: &str, bin: &Path) -> Result<Option<String>> {
+    let Some((start, body)) = old.split_once(&format!("{BEGIN}\n")) else {
+        return Ok(None);
+    };
+    let Some((settings, rest)) = body.split_once(&format!("{END}\n")) else {
+        return Ok(None);
+    };
+    let bin = text(bin)?;
+    let fish = bin.replace('\\', "\\\\").replace('\'', "\\'");
+    let assigned = format!("  *) export PATH={}:\"$PATH\" ;;", sh_quote(bin));
+    if settings
+        .lines()
+        .any(|line| line == assigned || line == format!("fish_add_path -- '{fish}'"))
+    {
+        Ok(Some(format!("{start}{rest}")))
+    } else {
+        Ok(None)
+    }
 }
 
 fn launcher_text(context: &Context, executable: &Path, media_bin: &Path) -> Result<String> {
@@ -394,6 +456,25 @@ fn update_windows_path(context: &Context) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unregister_preserves_unrelated_shell_content() {
+        let bin = Path::new("/home/example/.local/bin");
+        let original = "# custom setup\nexport EDITOR=vim\n";
+        let profile = update_profile(
+            original,
+            "  *) export PATH='/home/example/.local/bin':\"$PATH\" ;;",
+        )
+        .unwrap();
+        assert_eq!(
+            remove_profile(&profile, bin).unwrap().as_deref(),
+            Some(original)
+        );
+        assert_eq!(
+            remove_profile(&profile, Path::new("/other/bin")).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn profile_replaces_its_own_block_without_duplicate_or_unrelated_changes() {

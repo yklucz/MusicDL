@@ -105,6 +105,19 @@ fn enable_wal(connection: &Connection) -> Result<()> {
 }
 
 impl Store {
+    /// Open the download index without creating or upgrading an existing profile.
+    pub fn recorded_downloads(database: &Path) -> Result<Vec<(String, String)>> {
+        let connection =
+            Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut query = connection.prepare(
+            "SELECT DISTINCT output_path, file_hash FROM jobs
+             WHERE status='completed' AND output_path IS NOT NULL AND file_hash IS NOT NULL",
+        )?;
+        Ok(query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn open(file: impl AsRef<Path>) -> Result<Self> {
         let file = file.as_ref();
         if file != Path::new(":memory:") {

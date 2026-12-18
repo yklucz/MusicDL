@@ -38,3 +38,17 @@ printf '%s\n' "$doctor"
 pinned="$(sed -n 's/^const YTDLP: &str = "\([^"]*\)";$/\1/p' rust/musicdl-setup/src/install.rs)"
 test -n "$pinned"
 grep -F "ytdlp: $pinned" <<< "$doctor"
+launch uninstall --help
+if launch uninstall --purge </dev/null; then
+  echo 'Purge proceeded without interactive confirmation.' >&2
+  exit 1
+fi
+test "$(launch --version | tr -d '\r')" = "$version"
+launch uninstall </dev/null
+for _ in {1..120}; do
+  if [[ ! -e "$launcher" && ! -e "$current" ]]; then break; fi
+  sleep .25
+done
+test ! -e "$launcher"
+test ! -e "$current"
+cmp "$stage/before.json" "$stage/profile/config.json"

@@ -6,6 +6,7 @@ mod common;
 mod install;
 mod launcher;
 pub mod release;
+pub mod uninstall;
 
 #[derive(Clone, Debug)]
 pub struct Options {

@@ -41,7 +41,7 @@ fn error(message: impl Into<String>) -> Error {
     Error::new("UPDATE", message)
 }
 
-fn stable_version(version: &str) -> Result<Version> {
+pub(crate) fn stable_version(version: &str) -> Result<Version> {
     let version = Version::parse(version).map_err(|_| error("Invalid MusicDL release version."))?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err(error("Expected a stable MusicDL version."));
@@ -49,7 +49,7 @@ fn stable_version(version: &str) -> Result<Version> {
     Ok(version)
 }
 
-fn install_root() -> Result<PathBuf> {
+pub(crate) fn install_root() -> Result<PathBuf> {
     let home = home_dir()?;
     if cfg!(windows) {
         Ok(std::env::var_os("LOCALAPPDATA")
@@ -81,13 +81,20 @@ pub async fn setup(version: &str, check: bool, dry_run: bool, no_system: bool) -
     .map_err(|cause| error(cause.to_string()))?
 }
 
-fn installed(version: &Version) -> Result<bool> {
+pub(crate) fn installed(version: &Version) -> Result<bool> {
     let root = match fs::canonicalize(install_root()?) {
         Ok(root) => normal_path(root),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(cause) => return Err(cause.into()),
     };
     Ok(normal_path(std::env::current_exe()?) == launcher::release_binary(&root, version))
+}
+
+pub fn session_lock(version: &str) -> Result<Option<fs::File>> {
+    if installed(&stable_version(version)?)? {
+        return install::installation_lock(&install_root()?.join(".tools"), true).map(Some);
+    }
+    Ok(None)
 }
 
 fn asset_name() -> Result<String> {

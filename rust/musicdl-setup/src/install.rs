@@ -29,15 +29,7 @@ pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary
     let _installation_lock = if context.release.is_some() && !context.readonly() {
         let base = context.options.root.join(".tools");
         require_owned_directory(&base)?;
-        let lock = base.join("install.lock");
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock)?;
-        file.try_lock()
-            .map_err(|error| fail(format!("Cannot lock MusicDL installation: {error}")))?;
-        Some(file)
+        Some(installation_lock(&base, false)?)
     } else {
         None
     };
@@ -68,6 +60,31 @@ pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary
         command: Some(command),
         bin_dir: context.bin,
     })
+}
+
+pub(crate) fn installation_lock(tools: &Path, shared: bool) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(tools.join("install.lock"))?;
+    let lock = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    lock.map_err(|error| {
+        fail(format!(
+            "Close other MusicDL sessions and retry. Installation lock: {error}"
+        ))
+    })?;
+    if tools.join("uninstall.pending").try_exists()? {
+        return Err(fail(
+            "MusicDL uninstall is still running. Wait for it to finish.",
+        ));
+    }
+    Ok(file)
 }
 
 fn require_owned_directory(path: &Path) -> Result<()> {
