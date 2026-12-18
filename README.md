@@ -33,9 +33,9 @@ Run `musicdl`. Paste a YouTube, YouTube Music, or Spotify link, or enter a song 
 | **F3** | Your local library and player |
 | **F4** | Settings and dependency checks |
 
-Downloads go to `~/Music/MusicDL/Downloads` by default. Collections use folders named for the playlist or album. Change the location or turn off playlist folders in **Settings**.
+Downloads go to `~/Music/MusicDL/Downloads` by default. Collections use folders named for the playlist or album. Spotify playlist folders start under `~/Music/MusicDL` with the default settings. Change the location or turn off playlist folders in **Settings**.
 
-Spotify links use Spotify metadata to find matching audio on YouTube. MusicDL leaves the queue unchanged when it cannot verify the complete playlist. If you have a track selection, `musicdl download --spotify-track-list ./tracks.txt` accepts one `Artist - Title` per line. You can also use `Artist - Title | 3:20` or `Artist - Title | 3:20 | Album`. Download only audio you have permission to save.
+Spotify links use Spotify metadata to find matching audio on YouTube. MusicDL leaves the queue unchanged when it cannot verify the complete playlist. For a hand-picked track list, use `musicdl download 'SPOTIFY_PLAYLIST_URL' --spotify-track-list ./tracks.txt`. Write one `Artist - Title` per line, optionally adding ` | 3:20` for duration or ` | 3:20 | Album` for duration and album. Download only audio you have permission to save.
 
 ### Terminal shortcuts
 
