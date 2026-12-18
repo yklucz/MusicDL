@@ -53,10 +53,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev ffmpeg
       - name: Install macOS FFmpeg
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: command -v ffmpeg && command -v ffprobe || brew install ffmpeg
+      - name: Install Intel macOS FFmpeg test tools
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          # Intel Homebrew builds current FFmpeg and its dependencies from source.
+          base=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+          bin="$RUNNER_TEMP/ffmpeg-bin"
+          mkdir -p "$bin"
+          fetch_tool() {
+            local tool="$1" digest="$2"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fLsS --max-time 180 \
+              "$base/$tool-darwin-x64.gz" -o "$bin/$tool.gz"
+            echo "$digest  $bin/$tool.gz" | shasum -a 256 -c
+            gzip -dc "$bin/$tool.gz" > "$bin/$tool"
+            chmod 755 "$bin/$tool"
+            "$bin/$tool" -version
+          }
+          fetch_tool ffmpeg 929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106
+          fetch_tool ffprobe d4da574d6e2e197bd259b47d69cf262df9e312af24ad960444f6d806d3d4c186
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Install x64 Windows FFmpeg
         if: runner.os == 'Windows' && runner.arch == 'X64'
         shell: pwsh
