@@ -46,11 +46,7 @@ fn uninstall(context: &Context, purge: bool) -> Result<()> {
     let _lock = installation_lock(&tools, false)?;
     let command = launcher::uninstall_launcher(context)?;
     let profile = app_paths()?;
-    if profile.config.starts_with(&tools) {
-        return Err(fail(
-            "Move the MusicDL profile outside its installation directory before uninstalling.",
-        ));
-    }
+    verify_profile_location(&profile.config, &profile.state, &tools)?;
     if is_file(&profile.settings)?
         && let Ok(settings) =
             serde_json::from_slice::<serde_json::Value>(&fs::read(&profile.settings)?)
@@ -66,10 +62,7 @@ fn uninstall(context: &Context, purge: bool) -> Result<()> {
             .flatten()
             .filter_map(|value| value.as_str());
         for directory in downloads.chain(library) {
-            let path = expand_path(directory)?;
-            if path.starts_with(&tools)
-                || fs::canonicalize(path).is_ok_and(|path| normal_path(path).starts_with(&tools))
-            {
+            if within_installation(Path::new(directory), &tools)? {
                 return Err(fail(
                     "Move music stored inside MusicDL's installation directory before uninstalling.",
                 ));
@@ -97,6 +90,35 @@ fn uninstall(context: &Context, purge: bool) -> Result<()> {
         println!("MusicDL data kept at {}.", profile.config.display());
     }
     remove_installation(context, &command, &tools)?;
+    Ok(())
+}
+
+fn within_installation(path: &Path, tools: &Path) -> Result<bool> {
+    let path = expand_path(path)?;
+    if path.starts_with(tools) {
+        return Ok(true);
+    }
+    for ancestor in path.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(resolved) => {
+                let suffix = path
+                    .strip_prefix(ancestor)
+                    .expect("ancestor of the same path");
+                return Ok(normal_path(resolved).join(suffix).starts_with(tools));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn verify_profile_location(config: &Path, state: &Path, tools: &Path) -> Result<()> {
+    if within_installation(config, tools)? || within_installation(state, tools)? {
+        return Err(fail(
+            "Move the MusicDL profile or state directory outside its installation directory before uninstalling.",
+        ));
+    }
     Ok(())
 }
 
@@ -133,10 +155,12 @@ fn purge_profile(profile: &AppPaths) -> Result<()> {
         );
         return Ok(());
     }
-    if normal_path(fs::canonicalize(&profile.config)?) != profile.config {
-        return Err(fail(
-            "The MusicDL profile path has been redirected. Remove it manually after reviewing it.",
-        ));
+    for path in [&profile.config, &profile.state] {
+        if path.try_exists()? && normal_path(fs::canonicalize(path)?) != expand_path(path)? {
+            return Err(fail(
+                "The MusicDL profile path has been redirected. Remove it manually after reviewing it.",
+            ));
+        }
     }
     let mut worker = WorkerLock::new(&profile.lock);
     if fs::symlink_metadata(&profile.lock).is_ok_and(|entry| !entry.is_file()) {
@@ -188,7 +212,10 @@ fn purge_profile(profile: &AppPaths) -> Result<()> {
         }
     }
     // An explicitly selected profile can share a folder with unrelated files.
-    let _ = fs::remove_dir(&profile.config);
+    let _ = fs::remove_dir(&profile.state);
+    if profile.config != profile.state {
+        let _ = fs::remove_dir(&profile.config);
+    }
     println!("Removed MusicDL profile data and {removed} verified downloads.");
     Ok(())
 }
@@ -267,6 +294,24 @@ mod tests {
         }
         fs::write(&path, b"replacement audio")?;
         assert!(!matching_download(&path, &hash)?);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_separate_state_inside_the_installation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = normal_path(fs::canonicalize(temp.path())?);
+        let tools = root.join("install/.tools");
+        fs::create_dir_all(&tools)?;
+        let config = root.join("configuration");
+        assert!(verify_profile_location(&config, &root.join("state"), &tools).is_ok());
+        assert!(verify_profile_location(&config, &tools.join("state/musicdl"), &tools).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("state-link");
+            std::os::unix::fs::symlink(&tools, &link)?;
+            assert!(verify_profile_location(&config, &link.join("musicdl"), &tools).is_err());
+        }
         Ok(())
     }
 

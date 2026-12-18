@@ -270,6 +270,14 @@ fn stable_launcher(context: &Context) -> Result<String> {
 
 #[cfg(unix)]
 pub(crate) fn remove_shell_registration(context: &Context) -> Result<()> {
+    let launcher = command_path(context);
+    let mut shared = false;
+    for entry in fs::read_dir(&context.bin)? {
+        if entry?.path() != launcher {
+            shared = true;
+            break;
+        }
+    }
     for name in [
         ".zshrc",
         ".bashrc",
@@ -285,7 +293,7 @@ pub(crate) fn remove_shell_registration(context: &Context) -> Result<()> {
         let Some(existing) = read_owned_file(&path)? else {
             continue;
         };
-        if let Some(updated) = remove_profile(&existing, &context.bin)? {
+        if let Some(updated) = remove_profile(&existing, &context.bin, shared)? {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
             atomic_write(&path, updated.as_bytes(), mode)?;
@@ -295,7 +303,7 @@ pub(crate) fn remove_shell_registration(context: &Context) -> Result<()> {
 }
 
 #[cfg(any(unix, test))]
-fn remove_profile(old: &str, bin: &Path) -> Result<Option<String>> {
+fn remove_profile(old: &str, bin: &Path, shared: bool) -> Result<Option<String>> {
     let Some((start, body)) = old.split_once(&format!("{BEGIN}\n")) else {
         return Ok(None);
     };
@@ -309,7 +317,12 @@ fn remove_profile(old: &str, bin: &Path) -> Result<Option<String>> {
         .lines()
         .any(|line| line == assigned || line == format!("fish_add_path -- '{fish}'"))
     {
-        Ok(Some(format!("{start}{rest}")))
+        if shared {
+            let cleaned = settings.replace("\nalias musicdl='noglob musicdl'\n", "\n");
+            Ok((cleaned != settings).then(|| format!("{start}{BEGIN}\n{cleaned}{END}\n{rest}")))
+        } else {
+            Ok(Some(format!("{start}{rest}")))
+        }
     } else {
         Ok(None)
     }
@@ -467,12 +480,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            remove_profile(&profile, bin).unwrap().as_deref(),
+            remove_profile(&profile, bin, false).unwrap().as_deref(),
             Some(original)
         );
         assert_eq!(
-            remove_profile(&profile, Path::new("/other/bin")).unwrap(),
+            remove_profile(&profile, Path::new("/other/bin"), false).unwrap(),
             None
+        );
+        assert_eq!(remove_profile(&profile, bin, true).unwrap(), None);
+        let zsh = profile.replace(END, &format!("alias musicdl='noglob musicdl'\n{END}"));
+        assert_eq!(
+            remove_profile(&zsh, bin, true).unwrap().as_deref(),
+            Some(profile.as_str())
         );
     }
 
