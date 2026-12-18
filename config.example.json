@@ -4,7 +4,7 @@
   "format": "mp3",
   "filenameTemplate": "{title} - {artist}",
   "structure": "flat",
-  "concurrency": 2,
+  "concurrency": 3,
   "maxRetries": 3,
   "retryBaseMs": 1000,
   "largeBatchThreshold": 20,
@@ -14,7 +14,6 @@
   "allowLocalUrls": false,
   "tools": {
     "ytdlp": "yt-dlp",
-    "spotdl": "spotdl",
     "ffmpeg": "ffmpeg",
     "ffprobe": "ffprobe"
   }

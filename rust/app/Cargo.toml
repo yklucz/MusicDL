@@ -1,0 +1,31 @@
+[package]
+name = "musicdl"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "A terminal music downloader and independent music library manager"
+
+[[bin]]
+name = "musicdl"
+path = "src/main.rs"
+
+[dependencies]
+clap = "4"
+musicdl-core = { path = "../musicdl-core" }
+musicdl-engine = { path = "../musicdl-engine" }
+musicdl-library = { path = "../musicdl-library" }
+musicdl-setup = { path = "../musicdl-setup" }
+musicdl-ui = { path = "../musicdl-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+musicdl-media = { path = "../musicdl-media" }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "io-util"] }
+tokio-util = "0.7"
