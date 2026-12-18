@@ -263,15 +263,30 @@ fn launcher_text(context: &Context, executable: &Path, media_bin: &Path) -> Resu
     let path = std::env::join_paths(directories).map_err(|error| fail(error.to_string()))?;
     let path = text(Path::new(&path))?;
     let binary = text(executable)?;
+    let downloader = media_bin.join(suffix("yt-dlp"));
+    let downloader = text(&downloader)?;
     if context.platform == "windows" {
         let path = path.replace('%', "%%");
         let binary = binary.replace('%', "%%");
+        let managed = if context.release.is_some() {
+            format!(
+                "set \"MUSICDL_MANAGED_YTDLP={}\"\r\n",
+                downloader.replace('%', "%%")
+            )
+        } else {
+            String::new()
+        };
         return Ok(format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif not defined _MUSICDL_CODEPAGE for /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nset \"PATH={path};%PATH%\"\r\n\"{binary}\" %*\r\nset \"_MUSICDL_EXIT=%errorlevel%\"\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b %_MUSICDL_EXIT%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif not defined _MUSICDL_CODEPAGE for /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nset \"PATH={path};%PATH%\"\r\n{managed}\"{binary}\" %*\r\nset \"_MUSICDL_EXIT=%errorlevel%\"\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b %_MUSICDL_EXIT%\r\n"
         ));
     }
+    let managed = if context.release.is_some() {
+        format!("export MUSICDL_MANAGED_YTDLP={}\n", sh_quote(downloader))
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "#!/bin/sh\n{marker}\nexport PATH={}:\"$PATH\"\nexec {} \"$@\"\n",
+        "#!/bin/sh\n{marker}\nexport PATH={}:\"$PATH\"\n{managed}exec {} \"$@\"\n",
         sh_quote(path),
         sh_quote(binary)
     ))

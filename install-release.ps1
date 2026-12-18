@@ -15,9 +15,9 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     $checksum = Join-Path $stage 'sha256'
     $binary = Join-Path $stage 'musicdl.exe'
-    Write-Output "Downloading MusicDL for $target…"
-    Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile $checksum
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $binary
+    Write-Output "Downloading MusicDL for $target"
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "$url.sha256" -OutFile $checksum
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $url -OutFile $binary
     $expected = (Get-Content -Raw -LiteralPath $checksum).Trim()
     if ($expected -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $expected) {
         throw 'MusicDL checksum verification failed. Rerun the installer to retry.'

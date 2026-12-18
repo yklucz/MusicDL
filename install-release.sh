@@ -28,8 +28,8 @@ url="https://github.com/yklucz/MusicDL/releases/latest/download/$name"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/musicdl-install.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 printf 'Downloading MusicDL for %s…\n' "$cpu-$os"
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fLsS "$url.sha256" -o "$stage/sha256"
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fLsS "$url" -o "$stage/musicdl"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fLsS "$url.sha256" -o "$stage/sha256"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fLsS "$url" -o "$stage/musicdl"
 expected="$(<"$stage/sha256")"
 actual="$("${hash[@]}" "$stage/musicdl")"
 if [[ ! "$expected" =~ ^[a-f0-9]{64}$ || "$expected" != "${actual%% *}" ]]; then

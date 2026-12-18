@@ -33,4 +33,8 @@ cmp "$stage/before.json" "$stage/profile/config.json"
 test "$(tr -d '\r\n' < "$current")" = "$version"
 test "$(launch --version | tr -d '\r')" = "$version"
 launch update --help
-launch doctor
+doctor="$(launch doctor)"
+printf '%s\n' "$doctor"
+pinned="$(sed -n 's/^const YTDLP: &str = "\([^"]*\)";$/\1/p' rust/musicdl-setup/src/install.rs)"
+test -n "$pinned"
+grep -F "ytdlp: $pinned" <<< "$doctor"

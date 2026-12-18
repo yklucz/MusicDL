@@ -13,7 +13,19 @@ pub struct ProviderRuntime {
 }
 
 pub(crate) fn bundled_tools(tools: Tools) -> Tools {
-    bundled_tools_from(tools, std::env::current_exe().ok().as_deref())
+    launcher_tools(
+        bundled_tools_from(tools, std::env::current_exe().ok().as_deref()),
+        std::env::var_os("MUSICDL_MANAGED_YTDLP").as_deref(),
+    )
+}
+
+fn launcher_tools(mut tools: Tools, downloader: Option<&OsStr>) -> Tools {
+    if tools.ytdlp == "yt-dlp"
+        && let Some(downloader) = downloader.filter(|path| Path::new(path).is_absolute())
+    {
+        tools.ytdlp = downloader.to_string_lossy().into_owned();
+    }
+    tools
 }
 
 fn bundled_tools_from(mut tools: Tools, executable: Option<&Path>) -> Tools {
@@ -90,8 +102,9 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
 
 impl ProviderRuntime {
     pub fn discover(tools: &Tools) -> Self {
+        let tools = bundled_tools(tools.clone());
         Self::discover_from(
-            tools,
+            &tools,
             std::env::var_os("MUSICDL_DENO").as_deref(),
             std::env::current_exe().ok().as_deref(),
             std::env::var_os("PATH").as_deref(),
@@ -324,4 +337,17 @@ mod tests {
         );
         assert_eq!(Path::new(&selected.deno), deno);
     }
+}
+#[test]
+fn launcher_downloader_overrides_only_the_default() {
+    let temp = tempfile::tempdir().expect("isolated profile");
+    let managed = temp.path().join("yt-dlp");
+    let tools = launcher_tools(Tools::default(), Some(managed.as_os_str()));
+    assert_eq!(tools.ytdlp, managed.to_string_lossy());
+    let custom = Tools {
+        ytdlp: "custom yt-dlp".into(),
+        ..Tools::default()
+    };
+    let tools = launcher_tools(custom, Some(managed.as_os_str()));
+    assert_eq!(tools.ytdlp, "custom yt-dlp");
 }

@@ -81,7 +81,7 @@ fn download_options(command: Command) -> Command {
 }
 
 pub fn cli() -> Command {
-    download_options(command("musicdl").version(env!("CARGO_PKG_VERSION"))
+    download_options(command("musicdl").bin_name("musicdl").version(env!("CARGO_PKG_VERSION"))
         .about("Universal music downloader and independent library manager. Download only content you are authorized to save.")
         .args_conflicts_with_subcommands(true).arg(many("input", false)))
         .subcommand(download_options(command("download").about("Resolve URLs, preview collections and download selected audio").arg(many("urls", true).value_name("URL"))))
