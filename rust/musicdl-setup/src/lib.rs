@@ -5,6 +5,7 @@ use std::path::PathBuf;
 mod common;
 mod install;
 mod launcher;
+pub mod release;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -24,7 +25,7 @@ pub struct Summary {
 }
 
 pub async fn run(options: Options) -> Result<Summary> {
-    tokio::task::spawn_blocking(move || install::run(options))
+    tokio::task::spawn_blocking(move || install::run(options, None))
         .await
         .map_err(|error| common::fail(error.to_string()))?
 }

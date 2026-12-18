@@ -1,0 +1,178 @@
+name: MusicDL release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: musicdl-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: .exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            extension: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+      EXTENSION: ${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - name: Install Linux audio dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev ffmpeg
+      - name: Install macOS FFmpeg
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: command -v ffmpeg && command -v ffprobe || brew install ffmpeg
+      - name: Install Intel macOS FFmpeg test tools
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          # Intel Homebrew builds current FFmpeg and its dependencies from source.
+          base=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+          bin="$RUNNER_TEMP/ffmpeg-bin"
+          mkdir -p "$bin"
+          fetch_tool() {
+            local tool="$1" digest="$2"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fLsS --max-time 180 \
+              "$base/$tool-darwin-x64.gz" -o "$bin/$tool.gz"
+            echo "$digest  $bin/$tool.gz" | shasum -a 256 -c
+            gzip -dc "$bin/$tool.gz" > "$bin/$tool"
+            chmod 755 "$bin/$tool"
+            "$bin/$tool" -version
+          }
+          fetch_tool ffmpeg 929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106
+          fetch_tool ffprobe d4da574d6e2e197bd259b47d69cf262df9e312af24ad960444f6d806d3d4c186
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Install x64 Windows FFmpeg
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Install native ARM64 Windows FFmpeg
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          # The URL and checksum come from the BtbN.FFmpeg.GPL.8.1 WinGet manifest.
+          $name = 'ffmpeg-n8.1.3-1018-g945159fc5b-winarm64-gpl-8.1'
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$name.zip"
+          Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '2C33782B84F6F6693A6A850A0905CFE570CC49016514C72C4C20B71AE52BFDD8') {
+            throw 'Windows ARM64 FFmpeg checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $bin = Join-Path $env:RUNNER_TEMP "$name/bin"
+          & "$bin/ffmpeg.exe" -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$bin/ffprobe.exe" -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin | Add-Content $env:GITHUB_PATH
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
+        shell: bash
+      - run: cargo test --locked --workspace --target "$TARGET" --no-fail-fast
+        shell: bash
+      - run: cargo build --locked --release --target "$TARGET"
+        shell: bash
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $binary = "target/$env:TARGET/release/musicdl$env:EXTENSION"
+          $version = & "./$binary" --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid binary or stable version.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Git tag must match the binary version.' }
+          $asset = "musicdl-$env:TARGET$env:EXTENSION"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $binary "dist/$asset"
+          (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii "dist/$asset.sha256"
+          ./release/notices.ps1 $env:TARGET "dist/notices-$env:TARGET.zip"
+      - name: Smoke-test the release installer in an isolated profile
+        shell: bash
+        run: bash release/smoke.sh "$PWD/target/$TARGET/release/musicdl$EXTENSION"
+      - name: Check PowerShell bootstrap syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install-release.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count) { throw ($errors | Out-String) }
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the complete stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          case "$comparison" in identical|ahead) ;; *) echo 'Tag is outside main'; exit 1 ;; esac
+          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-pc-windows-msvc x86_64-pc-windows-msvc; do
+            asset="dist/musicdl-$target"
+            [[ "$target" != *windows* ]] || asset+=.exe
+            test -s "$asset"
+            test "$(sha256sum "$asset" | cut -d ' ' -f 1)" = "$(tr -d '\r\n' < "$asset.sha256")"
+            test -s "dist/notices-$target.zip"
+          done
+          cp install-release.sh install-release.ps1 dist/
+          if gh release view "$GITHUB_REF_NAME" --json isDraft > release-state.json; then
+            test "$(jq -r .isDraft release-state.json)" = true
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "MusicDL ${GITHUB_REF_NAME#v}" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

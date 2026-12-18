@@ -160,6 +160,14 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
             Style::default().fg(theme.accent),
         ));
     }
+    if let Some(version) = &state.update {
+        let text = if region.width >= 48 {
+            format!("MusicDL {version} available · Run musicdl update")
+        } else {
+            "Update · musicdl update".into()
+        };
+        notices.push(Line::styled(text, Style::default().fg(theme.accent)));
+    }
     notices.extend(
         state
             .message
@@ -172,6 +180,9 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
     } else {
         None
     };
+    notices.truncate(usize::from(
+        area.height.saturating_sub(7 + u16::from(mini.is_some())),
+    ));
     let [title, nav, content, notices_area, mini_area, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),

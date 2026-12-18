@@ -127,7 +127,10 @@ target/
 /rust/audit.jsonl
 
 # Development-only files kept on the development branch
-/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/release.yml
 /docs/
 /scripts/
 /rust/app-cases/

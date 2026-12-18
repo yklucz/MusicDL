@@ -81,7 +81,7 @@ fn download_options(command: Command) -> Command {
 }
 
 pub fn cli() -> Command {
-    download_options(command("musicdl").version("1.0.0")
+    download_options(command("musicdl").bin_name("musicdl").version(env!("CARGO_PKG_VERSION"))
         .about("Universal music downloader and independent library manager. Download only content you are authorized to save.")
         .args_conflicts_with_subcommands(true).arg(many("input", false)))
         .subcommand(download_options(command("download").about("Resolve URLs, preview collections and download selected audio").arg(many("urls", true).value_name("URL"))))
@@ -116,8 +116,10 @@ pub fn cli() -> Command {
         .subcommand(command("config").about("Show and manage settings")
             .subcommand(command("path")).subcommand(command("set").arg(positional("key", true)).arg(positional("value", true))))
         .subcommand(command("doctor").about("Check official tools, encoders and Deno").arg(flag("json")))
+        .subcommand(command("update").about("Install the latest stable MusicDL release"))
         .subcommand(command("setup").about("Install/check the isolated media tools and register MusicDL")
-            .arg(flag("check")).arg(flag("dry-run")).arg(flag("no-system")).arg(value("root")))
+            .arg(flag("check")).arg(flag("dry-run")).arg(flag("no-system"))
+            .arg(flag("release").conflicts_with("root")).arg(value("root")))
         .after_help("Examples:\n  musicdl 'https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID'\n  musicdl download 'URL' --single\n  musicdl download 'PLAYLIST_URL' --playlist --yes --local-playlist\n  musicdl library import ~/Music\n  musicdl export /Volumes/SDCARD --device canary3ds --playlist Favorites\n\nMusicDL matches Spotify recordings against YouTube.\nQuote URLs containing &. No DRM or authentication restrictions are bypassed.")
 }
 
@@ -238,8 +240,15 @@ pub async fn run_with(argv: Vec<OsString>, factory: AppFactory) -> u8 {
             return if informational { 0 } else { 1 };
         }
     };
-    if let Some(("setup", options)) = matches.subcommand() {
-        return match crate::setup::run(options).await {
+    let maintenance = match matches.subcommand() {
+        Some(("setup", options)) => Some(crate::setup::run(options).await),
+        Some(("update", _)) => {
+            Some(musicdl_setup::release::update(env!("CARGO_PKG_VERSION")).await)
+        }
+        _ => None,
+    };
+    if let Some(result) = maintenance {
+        return match result {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("MusicDL: {}", redact(&error.message));
@@ -466,6 +475,7 @@ fn legacy_parent_options(argv: Vec<OsString>) -> std::result::Result<Vec<OsStrin
             "config",
             "doctor",
             "setup",
+            "update",
             "help",
         ];
         let sub = remaining.get(1).and_then(|word| word.to_str());
@@ -543,7 +553,12 @@ async fn dispatch(
             ));
         }
         if prompts.interactive() {
-            launch_dashboard(app.clone(), Tab::Downloads).await?;
+            launch_dashboard(
+                app.clone(),
+                Tab::Downloads,
+                musicdl_setup::release::available(env!("CARGO_PKG_VERSION")),
+            )
+            .await?;
         } else {
             cli().print_long_help()?;
             println!();

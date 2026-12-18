@@ -30,6 +30,31 @@ fn marker(context: &Context) -> Result<String> {
     ))
 }
 
+fn owns_previous_checkout(context: &Context, content: &str) -> bool {
+    if context.release.is_none() {
+        return false;
+    }
+    let comment = if context.platform == "windows" {
+        "rem"
+    } else {
+        "#"
+    };
+    let marker = format!("{comment} MusicDL managed launcher ");
+    let Some(root) = content
+        .lines()
+        .find_map(|line| line.strip_prefix(&marker))
+        .and_then(|value| serde_json::from_str::<PathBuf>(value).ok())
+        .filter(|root| root.is_absolute())
+    else {
+        return false;
+    };
+    let owner = read_owned_file(&root.join(".tools/musicdl/owner.json"));
+    owner.ok().flatten().is_some_and(|actual| {
+        owner_at(&root).is_ok_and(|expected| actual == expected)
+            && root.join("rust/app/Cargo.toml").is_file()
+    })
+}
+
 fn read_owned_file(file: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(file) {
         Ok(metadata)
@@ -59,6 +84,7 @@ pub fn preflight(context: &Context) -> Result<()> {
             } else if let Some(content) = read_owned_file(&command)? {
                 let expected = marker(context)?;
                 content.lines().any(|line| line == expected)
+                    || owns_previous_checkout(context, &content)
                     || context.platform == "windows"
                         && content == format!("@echo off\r\nnode \"{}\" %*\r\n", text(&legacy)?)
             } else {
@@ -74,7 +100,7 @@ pub fn preflight(context: &Context) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let managed = context.tools().join("musicdl");
+    let managed = context.managed();
     match fs::symlink_metadata(&managed) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             let expected = owner(context)?;
@@ -94,22 +120,41 @@ pub fn preflight(context: &Context) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    if let Some(release) = &context.release
+        && let Some(installed) = read_owned_file(&managed.join("current"))?
+    {
+        let installed = semver::Version::parse(installed.trim())
+            .map_err(|_| fail("The MusicDL release pointer is invalid."))?;
+        if installed > *release {
+            return Err(fail("A newer MusicDL release is already installed."));
+        }
+    }
     let _ = posix_profiles(context)?;
     Ok(())
 }
 
 fn owner(context: &Context) -> Result<String> {
-    Ok(serde_json::to_string(
-        &serde_json::json!({"schema": 1, "root": text(&context.options.root)?}),
-    )? + "\n")
+    owner_at(&context.options.root)
+}
+
+fn owner_at(root: &Path) -> Result<String> {
+    Ok(serde_json::to_string(&serde_json::json!({"schema": 1, "root": text(root)?}))? + "\n")
+}
+
+pub(crate) fn release_binary(root: &Path, version: &semver::Version) -> PathBuf {
+    root.join(".tools/musicdl/bin")
+        .join(suffix(&format!("musicdl-{version}")))
 }
 
 pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<PathBuf> {
     preflight(context)?;
-    let managed = context.tools().join("musicdl");
-    let executable = managed.join("bin").join(suffix("musicdl"));
+    let managed = context.managed();
+    let executable = match &context.release {
+        Some(version) => release_binary(&context.options.root, version),
+        None => managed.join("bin").join(suffix("musicdl")),
+    };
     let target = command_path(context);
-    let content = launcher_text(context, &executable, media_bin)?;
+    let mut content = launcher_text(context, &executable, media_bin)?;
     let updates = posix_profiles(context)?;
     if !managed.exists() {
         fs::create_dir(&managed)?;
@@ -128,8 +173,19 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
         )));
     }
     let bytes = fs::read(source)?;
-    if fs::read(&executable).ok().as_deref() != Some(bytes.as_slice()) {
-        atomic_write(&executable, &bytes, 0o755)?;
+    match fs::read(&executable) {
+        Ok(previous) if previous == bytes => {}
+        Ok(_) if context.release.is_some() => {
+            return Err(fail(format!(
+                "Different executable already installed as {}.",
+                executable.display()
+            )));
+        }
+        Ok(_) => atomic_write(&executable, &bytes, 0o755)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            atomic_write(&executable, &bytes, 0o755)?;
+        }
+        Err(error) => return Err(error.into()),
     }
     if std::env::var_os("MUSICDL_SKIP_PATH").is_none() {
         if context.platform == "windows" {
@@ -140,10 +196,61 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
             }
         }
     }
-    if fs::read_to_string(&target).ok().as_deref() != Some(content.as_str()) {
+    if let Some(version) = &context.release {
+        let extension = if context.platform == "windows" {
+            "cmd"
+        } else {
+            "sh"
+        };
+        let forward = managed
+            .join("bin")
+            .join(format!("launch-{version}.{extension}"));
+        write_launcher(&forward, &content)?;
+        content = stable_launcher(context)?;
+        let current = managed.join("current");
+        let newline = if context.platform == "windows" {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let selected = format!("{version}{newline}");
+        if read_owned_file(&current)?.as_deref() != Some(selected.as_str()) {
+            atomic_write(&current, selected.as_bytes(), 0o600)?;
+        }
+    }
+    // Preflight also permits the old owned symlink. Replace the link itself.
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
         atomic_write(&target, content.as_bytes(), 0o755)?;
+    } else {
+        write_launcher(&target, &content)?;
     }
     Ok(target)
+}
+
+fn write_launcher(target: &Path, content: &str) -> Result<()> {
+    if read_owned_file(target)?.as_deref() != Some(content) {
+        atomic_write(target, content.as_bytes(), 0o755)?;
+    }
+    Ok(())
+}
+
+fn stable_launcher(context: &Context) -> Result<String> {
+    let marker = marker(context)?;
+    let root = context.managed();
+    let current = root.join("current");
+    let bin = root.join("bin");
+    if context.platform == "windows" {
+        let current = text(&current)?.replace('%', "%%");
+        let bin = text(&bin)?.replace('%', "%%");
+        return Ok(format!(
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nfindstr /r /x \"[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\" \"{current}\" >nul || goto unreadable\r\nset /p \"_MUSICDL_RELEASE=\"<\"{current}\"\r\n\"{bin}\\launch-%_MUSICDL_RELEASE%.cmd\" %*\r\n:unreadable\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b 1\r\n"
+        ));
+    }
+    let current = sh_quote(text(&current)?);
+    let bin = sh_quote(text(&bin)?);
+    Ok(format!(
+        "#!/bin/sh\n{marker}\nIFS= read -r release < {current} || exit 1\ncase \"$release\" in ''|*[!0-9.]*) exit 1;; esac\nexec {bin}/\"launch-$release.sh\" \"$@\"\n"
+    ))
 }
 
 fn launcher_text(context: &Context, executable: &Path, media_bin: &Path) -> Result<String> {
@@ -156,15 +263,30 @@ fn launcher_text(context: &Context, executable: &Path, media_bin: &Path) -> Resu
     let path = std::env::join_paths(directories).map_err(|error| fail(error.to_string()))?;
     let path = text(Path::new(&path))?;
     let binary = text(executable)?;
+    let downloader = media_bin.join(suffix("yt-dlp"));
+    let downloader = text(&downloader)?;
     if context.platform == "windows" {
         let path = path.replace('%', "%%");
         let binary = binary.replace('%', "%%");
+        let managed = if context.release.is_some() {
+            format!(
+                "set \"MUSICDL_MANAGED_YTDLP={}\"\r\n",
+                downloader.replace('%', "%%")
+            )
+        } else {
+            String::new()
+        };
         return Ok(format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nset \"PATH={path};%PATH%\"\r\n\"{binary}\" %*\r\nset \"_MUSICDL_EXIT=%errorlevel%\"\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b %_MUSICDL_EXIT%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif not defined _MUSICDL_CODEPAGE for /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nset \"PATH={path};%PATH%\"\r\n{managed}\"{binary}\" %*\r\nset \"_MUSICDL_EXIT=%errorlevel%\"\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b %_MUSICDL_EXIT%\r\n"
         ));
     }
+    let managed = if context.release.is_some() {
+        format!("export MUSICDL_MANAGED_YTDLP={}\n", sh_quote(downloader))
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "#!/bin/sh\n{marker}\nexport PATH={}:\"$PATH\"\nexec {} \"$@\"\n",
+        "#!/bin/sh\n{marker}\nexport PATH={}:\"$PATH\"\n{managed}exec {} \"$@\"\n",
         sh_quote(path),
         sh_quote(binary)
     ))
@@ -286,6 +408,81 @@ mod tests {
         assert!(update_profile(&format!("{BEGIN}\n"), "add first").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn selects_a_new_release_without_replacing_the_launcher_or_old_binary() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("user with spaces");
+        fs::create_dir(&home).unwrap();
+        let root = home.join("release");
+        fs::create_dir_all(root.join(".tools")).unwrap();
+        let first = semver::Version::new(1, 0, 0);
+        let second = semver::Version::new(1, 1, 0);
+        let mut context = Context {
+            options: crate::Options {
+                root: root.clone(),
+                check: false,
+                dry_run: false,
+                no_system: true,
+            },
+            home: home.clone(),
+            bin: home.join("bin"),
+            path: Default::default(),
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH.into(),
+            release: Some(first.clone()),
+        };
+        // Only the managed launcher changes when migrating from the checkout.
+        let checkout = home.join("source");
+        fs::create_dir_all(checkout.join("rust/app")).unwrap();
+        fs::create_dir_all(checkout.join(".tools/musicdl")).unwrap();
+        fs::write(checkout.join("rust/app/Cargo.toml"), b"").unwrap();
+        fs::write(
+            checkout.join(".tools/musicdl/owner.json"),
+            owner_at(&checkout).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir(&context.bin).unwrap();
+        fs::write(
+            command_path(&context),
+            format!(
+                "#!/bin/sh\n# MusicDL managed launcher {}\n",
+                serde_json::to_string(&checkout).unwrap()
+            ),
+        )
+        .unwrap();
+        let candidate = sandbox.path().join("candidate");
+        let first_binary = b"#!/bin/sh\necho 1.0.0\n";
+        fs::write(&candidate, first_binary).unwrap();
+        let launcher = install(&context, &candidate, &home.join("media")).unwrap();
+        let stable = fs::read(&launcher).unwrap();
+        let launch = || {
+            let output = std::process::Command::new(&launcher).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(launch().trim(), "1.0.0");
+
+        let newer_binary = b"#!/bin/sh\necho 1.1.0\n";
+        fs::write(&candidate, newer_binary).unwrap();
+        context.release = Some(second.clone());
+        install(&context, &candidate, &home.join("media")).unwrap();
+        install(&context, &candidate, &home.join("media")).unwrap();
+        assert_eq!(launch().trim(), "1.1.0");
+        assert_eq!(fs::read(&launcher).unwrap(), stable);
+        assert_eq!(
+            fs::read(release_binary(&root, &first)).unwrap(),
+            first_binary
+        );
+        assert_eq!(
+            fs::read(release_binary(&root, &second)).unwrap(),
+            newer_binary
+        );
+        context.release = Some(first);
+        assert!(install(&context, &candidate, &home.join("media")).is_err());
+        assert_eq!(launch().trim(), "1.1.0");
+    }
+
     #[test]
     fn refuses_unrelated_launcher_and_accepts_exact_legacy_symlink() {
         let sandbox = tempfile::tempdir().unwrap();
@@ -305,6 +502,7 @@ mod tests {
             path: Default::default(),
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH.into(),
+            release: None,
         };
         let command = command_path(&context);
         fs::write(&command, b"personal existing launcher").unwrap();
