@@ -10,7 +10,7 @@ if [[ "$binary" == *.exe ]]; then
   export MUSICDL_HOME="$(cygpath -w "$stage/profile")"
   export MUSICDL_BIN_DIR="$(cygpath -w "$stage/bin")"
   launcher="$stage/bin/musicdl.cmd"
-  current="$stage/appdata/MusicDL/release/.tools/musicdl/current"
+  install_root="$stage/appdata/MusicDL/release"
   launch() { MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "$(cygpath -w "$launcher")" "$@"; }
 else
   export HOME="$stage/home"
@@ -18,9 +18,10 @@ else
   export MUSICDL_HOME="$stage/profile"
   export MUSICDL_BIN_DIR="$stage/bin"
   launcher="$stage/bin/musicdl"
-  current="$HOME/.local/share/musicdl/.tools/musicdl/current"
+  install_root="$HOME/.local/share/musicdl"
   launch() { "$launcher" "$@"; }
 fi
+current="$install_root/.tools/musicdl/current"
 ffmpeg -version
 ffprobe -version
 version="$("$binary" --version | tr -d '\r')"
@@ -47,9 +48,9 @@ fi
 test "$(launch --version | tr -d '\r')" = "$version"
 launch uninstall </dev/null
 for _ in {1..120}; do
-  if [[ ! -e "$launcher" && ! -e "$current" ]]; then break; fi
-  sleep .25
+  if [[ ! -e "$launcher" && ! -e "$install_root" ]]; then break; fi
+  sleep 1
 done
 test ! -e "$launcher"
-test ! -e "$current"
+test ! -e "$install_root"
 cmp "$stage/before.json" "$stage/profile/config.json"

@@ -3,15 +3,22 @@ $tools = $env:MUSICDL_REMOVE_TOOLS
 $launcher = $env:MUSICDL_REMOVE_COMMAND
 $pending = Join-Path $tools 'uninstall.pending'
 
-function Remove-InstallationItem($item) {
+function Remove-InstallationItem([string]$path) {
+    $attributes = [IO.File]::GetAttributes($path)
     # Never walk a junction or symlink into a different directory.
-    if ($item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Get-ChildItem -LiteralPath $item.FullName -Force | ForEach-Object { Remove-InstallationItem $_ }
-    } elseif (!$item.PSIsContainer) {
-        Remove-Item -LiteralPath $item.FullName -Force
-        return
+    if ($attributes -band [IO.FileAttributes]::Directory) {
+        if (!($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($path)) {
+                Remove-InstallationItem $child
+            }
+        }
+        [IO.Directory]::Delete($path)
+    } else {
+        if (($attributes -band [IO.FileAttributes]::ReadOnly) -and !($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            [IO.File]::SetAttributes($path, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
+        [IO.File]::Delete($path)
     }
-    $item.Delete()
 }
 
 try {
@@ -23,10 +30,10 @@ try {
     # The batch launcher may still be returning from the old executable.
     for ($attempt = 0; ; $attempt++) {
         try {
-            Get-ChildItem -LiteralPath $tools -Force |
-                Where-Object Name -ne 'uninstall.pending' |
-                ForEach-Object { Remove-InstallationItem $_ }
-            Remove-Item -LiteralPath $pending
+            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($tools)) {
+                if ($child -ne $pending) { Remove-InstallationItem $child }
+            }
+            [IO.File]::Delete($pending)
             [IO.Directory]::Delete($tools)
             break
         } catch {
@@ -34,7 +41,7 @@ try {
             Start-Sleep -Milliseconds 250
         }
     }
-    Remove-Item -LiteralPath $launcher
+    [IO.File]::Delete($launcher)
     $root = Get-Item -LiteralPath (Split-Path -Parent $tools)
     if (!(Get-ChildItem -LiteralPath $root.FullName -Force)) { $root.Delete() }
     $bin = Split-Path -Parent $launcher
