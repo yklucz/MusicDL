@@ -145,16 +145,29 @@ fn purge_profile(profile: &AppPaths) -> Result<()> {
     worker.acquire()?;
     let mut removed = 0;
     if has_db {
-        for (path, hash) in Store::recorded_downloads(&profile.database)? {
-            if matching_download(Path::new(&path), &hash)? {
+        let staging = fs::canonicalize(&profile.staging)
+            .is_ok_and(|path| normal_path(path) == profile.staging);
+        for job in Store::recorded_downloads(&profile.database)? {
+            if let Some((path, hash)) = job.completed_file
+                && matching_download(Path::new(&path), &hash)?
+            {
                 fs::remove_file(path)?;
                 removed += 1;
             }
+            if staging
+                && job.id.len() == 36
+                && job.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            {
+                let directory = profile.staging.join(job.id);
+                if fs::symlink_metadata(&directory).is_ok_and(|entry| entry.is_dir())
+                    && fs::canonicalize(&directory).is_ok_and(|path| normal_path(path) == directory)
+                {
+                    fs::remove_dir_all(directory)?;
+                }
+            }
         }
     }
-    if fs::symlink_metadata(&profile.staging).is_ok_and(|entry| entry.is_dir()) {
-        fs::remove_dir_all(&profile.staging)?;
-    }
+    let _ = fs::remove_dir(&profile.staging);
     worker.release()?;
     let mut files: Vec<PathBuf> = vec![profile.lock.clone()];
     if settings_known {
@@ -284,10 +297,15 @@ mod tests {
         let verified = root.join("verified.mp3");
         let changed = root.join("changed.mp3");
         let imported = root.join("imported.mp3");
+        let job_id = "07c5176a-46ed-4713-83c7-7d019fb0027a";
+        let job_staging = profile.staging.join(job_id);
+        fs::create_dir_all(&job_staging)?;
+        let unknown_staging = profile.staging.join("keep.txt");
+        fs::write(&unknown_staging, "keep")?;
         fs::write(&verified, b"saved audio")?;
         let hash = hash_file(&verified)?;
         for (id, output, contents) in [
-            ("one", &verified, b"saved audio".as_slice()),
+            (job_id, &verified, b"saved audio".as_slice()),
             ("two", &changed, b"new recording".as_slice()),
         ] {
             fs::write(output, contents)?;
@@ -310,6 +328,7 @@ mod tests {
         purge_profile(&profile)?;
         assert!(!verified.exists() && !profile.settings.exists() && !profile.database.exists());
         assert!(changed.exists() && imported.exists() && other_profile_file.exists());
+        assert!(!job_staging.exists() && unknown_staging.exists());
         Ok(())
     }
 }

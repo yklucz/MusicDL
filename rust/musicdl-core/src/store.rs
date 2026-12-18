@@ -85,6 +85,11 @@ pub struct StoreTransaction<'a> {
     connection: &'a Connection,
 }
 
+pub struct RecordedDownload {
+    pub id: String,
+    pub completed_file: Option<(String, String)>,
+}
+
 fn enable_wal(connection: &Connection) -> Result<()> {
     // SQLite can return BUSY immediately during a journal-mode change. Retry the
     // whole pragma outside a transaction so the other connection can finish opening.
@@ -106,15 +111,24 @@ fn enable_wal(connection: &Connection) -> Result<()> {
 
 impl Store {
     /// Open the download index without creating or upgrading an existing profile.
-    pub fn recorded_downloads(database: &Path) -> Result<Vec<(String, String)>> {
+    pub fn recorded_downloads(database: &Path) -> Result<Vec<RecordedDownload>> {
         let connection =
             Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut query = connection.prepare(
-            "SELECT DISTINCT output_path, file_hash FROM jobs
-             WHERE status='completed' AND output_path IS NOT NULL AND file_hash IS NOT NULL",
-        )?;
+        let mut query =
+            connection.prepare("SELECT id, status, output_path, file_hash FROM jobs")?;
         Ok(query
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([], |row| {
+                let output: Option<String> = row.get("output_path")?;
+                let hash: Option<String> = row.get("file_hash")?;
+                Ok(RecordedDownload {
+                    id: row.get("id")?,
+                    completed_file: if row.get::<_, String>("status")? == "completed" {
+                        output.zip(hash)
+                    } else {
+                        None
+                    },
+                })
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
