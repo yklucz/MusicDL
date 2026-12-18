@@ -20,7 +20,7 @@ Open a new terminal when installation finishes.
 & ([scriptblock]::Create((Invoke-RestMethod 'https://github.com/yklucz/MusicDL/releases/latest/download/install-release.ps1')))
 ```
 
-The installer supports Intel and Apple Silicon Macs, Linux on x64 and ARM64 with glibc 2.35 or newer, and Windows x64 and ARM64. Windows ARM64 needs native FFmpeg and ffprobe on PATH. Setup needs an internet connection.
+The installer supports Intel and Apple Silicon Macs, Linux on x64 and ARM64 with glibc 2.35 or newer, and Windows x64 and ARM64. Setup needs an internet connection. On Windows it uses WinGet if FFmpeg is missing.
 
 ## Use MusicDL
 

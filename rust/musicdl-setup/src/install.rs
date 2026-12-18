@@ -125,24 +125,28 @@ fn ensure_ffmpeg(context: &mut Context) -> Result<()> {
             }
             vec![("brew", vec!["install", "ffmpeg"])]
         }
-        "windows" if context.arch == "aarch64" => {
-            return Err(fail(
-                "Windows ARM64 requires native FFmpeg and ffprobe on PATH. The automatic winget FFmpeg installation targets x64.",
-            ));
-        }
-        "windows" if context.available("winget", &["--version"]) => vec![(
-            "winget",
-            vec![
-                "install",
-                "--id",
-                "Gyan.FFmpeg",
-                "--exact",
-                "--source",
+        "windows" if context.available("winget", &["--version"]) => {
+            let (package, architecture) = if context.arch == "aarch64" {
+                ("BtbN.FFmpeg.GPL.8.1", "arm64")
+            } else {
+                ("Gyan.FFmpeg", "x64")
+            };
+            vec![(
                 "winget",
-                "--accept-source-agreements",
-                "--accept-package-agreements",
-            ],
-        )],
+                vec![
+                    "install",
+                    "--id",
+                    package,
+                    "--architecture",
+                    architecture,
+                    "--exact",
+                    "--source",
+                    "winget",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                ],
+            )]
+        }
         "windows" => {
             return Err(fail(
                 "Install winget/App Installer or provide FFmpeg and ffprobe on PATH.",
