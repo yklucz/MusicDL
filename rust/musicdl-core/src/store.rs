@@ -110,6 +110,20 @@ fn enable_wal(connection: &Connection) -> Result<()> {
 }
 
 impl Store {
+    /// Paths that may contain user files, including outputs from per-job overrides.
+    pub fn stored_media_paths(database: &Path) -> Result<Vec<String>> {
+        let connection =
+            Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        all(
+            &connection,
+            "SELECT output_path FROM jobs WHERE output_path IS NOT NULL
+             UNION SELECT path FROM tracks
+             UNION SELECT output_path FROM download_playlists",
+            [],
+            |row| Ok(row.get(0)?),
+        )
+    }
+
     /// Open the download index without creating or upgrading an existing profile.
     pub fn recorded_downloads(database: &Path) -> Result<Vec<RecordedDownload>> {
         let connection =
