@@ -218,8 +218,6 @@ pub async fn run(argv: Vec<OsString>) -> u8 {
 
 pub async fn run_with(argv: Vec<OsString>, factory: AppFactory) -> u8 {
     report_fallbacks();
-    // Preserve the original Commander's parent-option consumption until the
-    // separately requested parser-conflict correction is explicitly approved.
     let argv = match legacy_parent_options(argv) {
         Ok(argv) => argv,
         Err(error) => {
@@ -348,6 +346,12 @@ async fn run_queue(app: &Arc<MusicDL>) -> Result<u8> {
         })
         .map(|job| job.id)
         .collect();
+    let pending_playlists: HashSet<_> = app
+        .store
+        .pending_download_playlists()?
+        .into_iter()
+        .map(|batch| batch.id)
+        .collect();
     app.manager.start().await?;
     let result = {
         let drain = app.manager.drain(app.operations.clone());
@@ -419,12 +423,21 @@ async fn run_queue(app: &Arc<MusicDL>) -> Result<u8> {
             }
         ))?;
     }
-    for batch in app.store.download_playlists()? {
+    let mut export_failed = false;
+    for batch in app
+        .store
+        .download_playlists()?
+        .into_iter()
+        .filter(|batch| pending_playlists.contains(&batch.id))
+    {
+        export_failed |= batch.status == "failed";
         if let Some(error) = batch.error {
             print(&format!("Playlist {}: {error}", batch.name))?;
         }
     }
-    Ok(u8::from(jobs.iter().any(|job| job.status == "failed")))
+    Ok(u8::from(
+        export_failed || jobs.iter().any(|job| job.status == "failed"),
+    ))
 }
 
 #[doc(hidden)]
@@ -444,12 +457,32 @@ pub fn report_fallbacks() {
 }
 
 fn legacy_parent_options(argv: Vec<OsString>) -> std::result::Result<Vec<OsString>, clap::Error> {
+    let named_commands = [
+        "resolve",
+        "search",
+        "queue",
+        "library",
+        "playlists",
+        "export",
+        "history",
+        "config",
+        "doctor",
+        "setup",
+        "update",
+        "uninstall",
+        "help",
+    ];
     let mut remaining = vec![argv.first().cloned().unwrap_or_else(|| "musicdl".into())];
     let mut parent = vec![OsString::from("musicdl")];
     let mut index = 1;
     while index < argv.len() {
         let word = argv[index].to_string_lossy();
         if word == "--" {
+            remaining.extend_from_slice(&argv[index..]);
+            break;
+        }
+        if remaining.len() == 1 && named_commands.contains(&word.as_ref()) {
+            // Once a named command owns the arguments, its options must reach Clap.
             remaining.extend_from_slice(&argv[index..]);
             break;
         }
@@ -477,23 +510,8 @@ fn legacy_parent_options(argv: Vec<OsString>) -> std::result::Result<Vec<OsStrin
     }
     if parent.len() > 1 {
         download_options(command("musicdl")).try_get_matches_from(parent.clone())?;
-        let known = [
-            "resolve",
-            "search",
-            "queue",
-            "library",
-            "playlists",
-            "export",
-            "history",
-            "config",
-            "doctor",
-            "setup",
-            "update",
-            "uninstall",
-            "help",
-        ];
         let sub = remaining.get(1).and_then(|word| word.to_str());
-        if sub.is_none_or(|word| !known.contains(&word)) {
+        if sub.is_none_or(|word| !named_commands.contains(&word)) {
             let insertion = remaining
                 .iter()
                 .position(|word| word == "--")
@@ -1106,6 +1124,52 @@ mod download_arguments {
     use super::*;
 
     #[test]
+    fn named_commands_keep_their_own_options() {
+        let parse = |argv: &[&str]| {
+            cli()
+                .try_get_matches_from(
+                    legacy_parent_options(argv.iter().map(OsString::from).collect()).unwrap(),
+                )
+                .unwrap()
+        };
+        let converted = parse(&[
+            "musicdl", "library", "convert", "track", "--format", "m4a", "--output", "test.m4a",
+        ]);
+        let convert = converted
+            .subcommand_matches("library")
+            .unwrap()
+            .subcommand_matches("convert")
+            .unwrap();
+        assert_eq!(
+            convert.get_one::<String>("format").map(String::as_str),
+            Some("m4a")
+        );
+
+        let queued = parse(&["musicdl", "queue", "retry", "track", "--queue-only"]);
+        let retry = queued
+            .subcommand_matches("queue")
+            .unwrap()
+            .subcommand_matches("retry")
+            .unwrap();
+        assert!(retry.get_flag("queue-only"));
+
+        let exported = parse(&[
+            "musicdl",
+            "export",
+            "folder",
+            "--playlist",
+            "Favorites",
+            "--yes",
+        ]);
+        let export = exported.subcommand_matches("export").unwrap();
+        assert!(export.get_flag("yes"));
+        assert_eq!(
+            export.get_one::<String>("playlist").map(String::as_str),
+            Some("Favorites")
+        );
+    }
+
+    #[test]
     fn accepts_joined_input_and_separate_trailing_urls_with_options() {
         let first = "https://open.spotify.com/playlist/6OKuYIIa079eYDaROuex0y?si=fixture";
         let second = "https://www.youtube.com/watch?v=AAAAAAAAAAA&list=PL_fixture";
@@ -1126,5 +1190,52 @@ mod download_arguments {
             assert!(flags.yes && enabled(options, "queue-only"));
             assert_eq!(flags.out.as_deref(), Some(Path::new("a folder")));
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_status_tests {
+    use super::*;
+    use musicdl_core::{
+        settings::{AppPaths, defaults},
+        store::Store,
+    };
+    use musicdl_media::process::ProcessRunner;
+
+    #[tokio::test]
+    async fn queue_returns_failure_for_a_newly_failed_playlist_export() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let paths = AppPaths {
+            config: root.into(),
+            state: root.into(),
+            settings: root.join("config.json"),
+            database: root.join("musicdl.sqlite"),
+            staging: root.join("staging"),
+            lock: root.join("worker.lock"),
+        };
+        let store = Store::open(&paths.database)?;
+        let output = root.join("fixture.m3u8");
+        let batch = store.create_download_playlist(
+            "Fixture",
+            &[],
+            &output.to_string_lossy(),
+            "mp3",
+            None,
+        )?;
+        // A user can delete the local playlist before its pending export finishes.
+        store.delete_playlist(&batch.playlist_id)?;
+        let app = MusicDL::new(defaults(root), paths, store, Arc::new(ProcessRunner));
+
+        let first = run_queue(&app).await?;
+        assert_eq!(app.store.download_playlists()?[0].status, "failed");
+        assert_eq!(first, 1);
+        assert_eq!(
+            run_queue(&app).await?,
+            0,
+            "a historical failure must not fail an idle run"
+        );
+        app.close().await?;
+        Ok(())
     }
 }

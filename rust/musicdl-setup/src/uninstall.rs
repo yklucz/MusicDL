@@ -47,6 +47,7 @@ fn uninstall(context: &Context, purge: bool) -> Result<()> {
     let command = launcher::uninstall_launcher(context)?;
     let profile = app_paths()?;
     verify_profile_location(&profile.config, &profile.state, &tools)?;
+    verify_saved_media_location(&profile.database, &tools)?;
     if is_file(&profile.settings)?
         && let Ok(settings) =
             serde_json::from_slice::<serde_json::Value>(&fs::read(&profile.settings)?)
@@ -118,6 +119,22 @@ fn verify_profile_location(config: &Path, state: &Path, tools: &Path) -> Result<
         return Err(fail(
             "Move the MusicDL profile or state directory outside its installation directory before uninstalling.",
         ));
+    }
+    Ok(())
+}
+
+fn verify_saved_media_location(database: &Path, tools: &Path) -> Result<()> {
+    if !database.try_exists()? {
+        return Ok(());
+    }
+    for entry in Store::stored_media_paths(database)? {
+        let path = expand_path(entry)?;
+        if within_installation(&path, tools)? && path.try_exists()? {
+            return Err(fail(format!(
+                "Move saved music or playlists outside the MusicDL installation before uninstalling. Found {}.",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -278,6 +295,43 @@ fn remove_installation(context: &Context, command: &Path, tools: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_protects_an_existing_download_in_the_tools_directory() -> Result<()> {
+        use musicdl_core::{
+            store::{JobPatch, Patch},
+            types::Job,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let root = normal_path(fs::canonicalize(temp.path())?);
+        let tools = root.join("install/.tools");
+        fs::create_dir_all(&tools)?;
+        let database = root.join("musicdl.sqlite");
+        let store = Store::open(&database)?;
+        let output = tools.join("Custom output.mp3");
+        store.add_job(&Job {
+            id: "fixture".into(),
+            status: "completed".into(),
+            ..Job::default()
+        })?;
+        store.update_job(
+            "fixture",
+            &JobPatch {
+                output_path: Patch::Value(output.to_string_lossy().into_owned()),
+                ..JobPatch::default()
+            },
+        )?;
+        store.close()?;
+
+        fs::write(&output, b"saved audio")?;
+        let error = verify_saved_media_location(&database, &tools).unwrap_err();
+        assert!(error.message.contains("Custom output.mp3"));
+        assert_eq!(fs::read(&output)?, b"saved audio");
+        fs::rename(&output, root.join("Moved output.mp3"))?;
+        verify_saved_media_location(&database, &tools)?;
+        Ok(())
+    }
 
     #[test]
     fn recorded_audio_must_still_match_and_cannot_be_a_link() -> Result<()> {
