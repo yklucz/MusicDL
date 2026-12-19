@@ -1,41 +1,19 @@
 use crate::{
     Options, Summary,
-    common::{download, executable, native_arch, normal_path, suffix},
+    common::{executable, native_arch, normal_path, suffix, verified},
     install, launcher,
 };
 use musicdl_core::{
     error::{Error, Result},
     safety::home_dir,
 };
+use reqwest::{StatusCode, Url, header::LOCATION, redirect::Policy};
 use semver::Version;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 const REPOSITORY: &str = "yklucz/MusicDL";
 const RELEASES: &str = "https://github.com/yklucz/MusicDL/releases";
-
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    size: usize,
-    digest: Option<String>,
-}
-
-struct Update {
-    version: Version,
-    name: String,
-    digest: String,
-    size: usize,
-}
+const LATEST: &str = "https://github.com/yklucz/MusicDL/releases/latest";
 
 fn error(message: impl Into<String>) -> Error {
     Error::new("UPDATE", message)
@@ -113,78 +91,57 @@ fn asset_name() -> Result<String> {
     Ok(suffix(&format!("musicdl-{arch}-{os}")))
 }
 
-fn newer_release(release: Release, current: &Version, asset_name: &str) -> Result<Option<Update>> {
-    if release.draft || release.prerelease {
-        return Ok(None);
-    }
-    let version = stable_version(release.tag_name.strip_prefix('v').unwrap_or_default())?;
-    if &version <= current {
-        return Ok(None);
-    }
-    let mut assets = release
-        .assets
-        .into_iter()
-        .filter(|asset| asset.name == asset_name);
-    let asset = assets
-        .next()
-        .ok_or_else(|| error(format!("MusicDL {version} has no binary for this system.")))?;
-    if assets.next().is_some() {
+fn version_from_redirect(status: StatusCode, location: Option<&str>) -> Result<Version> {
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(error(
-            "The release contains duplicate binaries for this system.",
+            "GitHub is temporarily limiting update checks. Try again later or use the one-command installer.",
         ));
     }
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            error("GitHub did not provide a valid SHA-256 digest for the release binary.")
-        })?;
-    Ok(Some(Update {
-        version,
-        name: asset.name,
-        digest: digest.to_ascii_lowercase(),
-        size: asset.size,
-    }))
+    if !matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    ) {
+        return Err(error(format!(
+            "GitHub did not return a stable release redirect ({status})."
+        )));
+    }
+    let base = Url::parse(LATEST).expect("valid MusicDL release URL");
+    let target = location
+        .and_then(|location| base.join(location).ok())
+        .ok_or_else(|| error("GitHub omitted the latest MusicDL release URL."))?;
+    let prefix = format!("{RELEASES}/tag/v");
+    let raw_version = target
+        .as_str()
+        .strip_prefix(&prefix)
+        .ok_or_else(|| error("GitHub redirected to an unexpected MusicDL release URL."))?;
+    stable_version(raw_version)
 }
 
-async fn latest(current: &Version, timeout: Duration) -> Result<Option<Update>> {
-    let name = asset_name()?;
+async fn latest(current: &Version, timeout: Duration) -> Result<Option<Version>> {
     let client = reqwest::Client::builder()
         .https_only(true)
+        .redirect(Policy::none())
         .timeout(timeout)
         .user_agent("MusicDL")
         .build()
         .map_err(|cause| error(cause.to_string()))?;
-    let mut response = client
-        .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
+    let response = client.head(LATEST).send().await.map_err(|cause| {
+        error(format!(
+            "Could not reach GitHub to check for updates: {cause}"
         ))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|cause| error(format!("Could not check GitHub for updates: {cause}")))?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(error("GitHub has no published stable MusicDL release."));
-    }
-    response = response
-        .error_for_status()
-        .map_err(|cause| error(format!("Could not check GitHub for updates: {cause}")))?;
-    let mut json = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|cause| error(cause.to_string()))?
-    {
-        if json.len() + chunk.len() > 256 * 1024 {
-            return Err(error("GitHub release metadata exceeds 256 KiB."));
-        }
-        json.extend_from_slice(&chunk);
-    }
-    let release = serde_json::from_slice(&json)
-        .map_err(|cause| error(format!("Invalid GitHub release metadata: {cause}")))?;
-    newer_release(release, current, &name)
+    })?;
+    let version = version_from_redirect(
+        response.status(),
+        response
+            .headers()
+            .get(LOCATION)
+            .and_then(|header| header.to_str().ok()),
+    )?;
+    Ok((version > *current).then_some(version))
 }
 
 pub async fn available(version: &str) -> Option<String> {
@@ -195,12 +152,12 @@ pub async fn available(version: &str) -> Option<String> {
     latest(&current, Duration::from_secs(4))
         .await
         .ok()?
-        .map(|update| update.version.to_string())
+        .map(|version| version.to_string())
 }
 
 pub async fn update(version: &str) -> Result<()> {
     let current = stable_version(version)?;
-    let Some(update) = latest(&current, Duration::from_secs(15)).await? else {
+    let Some(version) = latest(&current, Duration::from_secs(15)).await? else {
         println!("MusicDL {current} is up to date.");
         return Ok(());
     };
@@ -209,34 +166,30 @@ pub async fn update(version: &str) -> Result<()> {
             "Use the one-command installer at https://github.com/{REPOSITORY} to switch to release updates."
         )));
     }
-    println!("Downloading MusicDL {}…", update.version);
-    tokio::task::spawn_blocking(move || install_update(update))
+    let asset = asset_name()?;
+    println!("Downloading MusicDL {version}…");
+    tokio::task::spawn_blocking(move || install_update(&version, &asset))
         .await
         .map_err(|cause| error(cause.to_string()))?
 }
 
-fn verify(update: &Update, bytes: &[u8]) -> Result<()> {
-    if bytes.len() != update.size || format!("{:x}", Sha256::digest(bytes)) != update.digest {
-        return Err(error(
-            "The downloaded binary failed size or SHA-256 verification.",
-        ));
-    }
-    Ok(())
-}
-
-fn install_update(update: Update) -> Result<()> {
-    let bytes = download(&format!(
-        "{RELEASES}/download/v{}/{}",
-        update.version, update.name
-    ))?;
-    verify(&update, &bytes)?;
+fn install_update(version: &Version, asset: &str) -> Result<()> {
+    // Pin both the checksum and the binary to the discovered tag. The latest
+    // tag can change between requests.
+    let url = format!("{RELEASES}/download/v{version}/{asset}");
+    let bytes = verified(&url, asset, ".sha256").map_err(|cause| {
+        error(format!(
+            "Could not verify MusicDL {version}: {}",
+            cause.message
+        ))
+    })?;
     let stage = tempfile::tempdir()?;
     let candidate = stage.path().join(suffix("musicdl"));
     fs::write(&candidate, bytes)?;
     executable(&candidate)?;
     let output = Command::new(&candidate).arg("--version").output()?;
     if !output.status.success()
-        || String::from_utf8_lossy(&output.stdout).trim() != update.version.to_string()
+        || String::from_utf8_lossy(&output.stdout).trim() != version.to_string()
     {
         return Err(error(
             "The downloaded executable did not report the selected version.",
@@ -246,12 +199,9 @@ fn install_update(update: Update) -> Result<()> {
         .args(["setup", "--release", "--no-system"])
         .status()?;
     if !status.success() {
-        return Err(error(format!(
-            "MusicDL {} setup failed ({status}).",
-            update.version
-        )));
+        return Err(error(format!("MusicDL {version} setup failed ({status}).")));
     }
-    println!("Updated to MusicDL {}.", update.version);
+    println!("Updated to MusicDL {version}.");
     Ok(())
 }
 
@@ -259,60 +209,56 @@ fn install_update(update: Update) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn fixture(tag: &str, name: &str, bytes: &[u8]) -> Release {
-        serde_json::from_value(serde_json::json!({
-            "tag_name": tag,
-            "draft": false,
-            "prerelease": false,
-            "assets": [{"name": name, "digest": format!("sha256:{:x}", Sha256::digest(bytes)), "size": bytes.len()}],
-        })).unwrap()
+    #[test]
+    fn accepts_stable_absolute_and_relative_release_redirects() {
+        for target in [
+            "https://github.com/yklucz/MusicDL/releases/tag/v1.10.0",
+            "/yklucz/MusicDL/releases/tag/v1.10.0",
+            "tag/v1.10.0",
+        ] {
+            let version = version_from_redirect(StatusCode::FOUND, Some(target)).unwrap();
+            assert_eq!(version, Version::new(1, 10, 0));
+            assert!(version > Version::new(1, 9, 0));
+        }
     }
 
     #[test]
-    fn compares_versions_numerically_and_checks_binary_integrity() {
-        let current = Version::new(1, 9, 0);
-        let name = "musicdl-x86_64-unknown-linux-gnu";
-        let update = newer_release(fixture("v1.10.0", name, b"binary"), &current, name)
-            .unwrap()
-            .unwrap();
-        assert_eq!(update.version, Version::new(1, 10, 0));
-        assert!(verify(&update, b"binary").is_ok());
-        assert!(verify(&update, b"Binary").is_err());
-        assert!(verify(&update, b"short").is_err());
-    }
-
-    #[test]
-    fn ignores_drafts_prereleases_and_non_upgrades() {
-        let current = Version::new(1, 9, 0);
-        for tag in ["v1.9.0", "v1.8.0"] {
+    fn refuses_redirects_outside_the_repo_and_non_stable_tags() {
+        for target in [
+            "https://github.com.example.com/yklucz/MusicDL/releases/tag/v1.1.0",
+            "http://github.com/yklucz/MusicDL/releases/tag/v1.1.0",
+            "https://github.com/another/MusicDL/releases/tag/v1.1.0",
+            "/yklucz/MusicDL/releases/tag/v1.1.0-rc.1",
+            "/yklucz/MusicDL/releases/tag/v1.1.0+build",
+            "/yklucz/MusicDL/releases/tag/v1.1.0?download=yes",
+            "/yklucz/MusicDL/releases/tag/v1.1.0/extra",
+            "/yklucz/MusicDL/releases/tag/1.1.0",
+            "/yklucz/MusicDL/releases/latest",
+        ] {
             assert!(
-                newer_release(fixture(tag, "binary", b""), &current, "binary")
-                    .unwrap()
-                    .is_none()
+                version_from_redirect(StatusCode::FOUND, Some(target)).is_err(),
+                "{target}"
             );
         }
-        let mut release = fixture("v2.0.0-rc.1", "binary", b"");
-        release.prerelease = true;
-        assert!(
-            newer_release(release, &current, "binary")
-                .unwrap()
-                .is_none()
-        );
-        let mut release = fixture("v2.0.0", "binary", b"");
-        release.draft = true;
-        assert!(
-            newer_release(release, &current, "binary")
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
-    fn refuses_a_missing_binary_or_digest() {
-        let current = Version::new(1, 0, 0);
-        let mut release = fixture("v1.1.0", "other", b"");
-        assert!(newer_release(fixture("v1.1.0", "other", b""), &current, "binary").is_err());
-        release.assets[0].digest = None;
-        assert!(newer_release(release, &current, "other").is_err());
+    fn reports_http_errors_and_missing_location() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let failure = version_from_redirect(status, None).unwrap_err();
+            assert!(
+                failure
+                    .message
+                    .contains("temporarily limiting update checks")
+            );
+        }
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::OK,
+        ] {
+            assert!(version_from_redirect(status, None).is_err());
+        }
+        assert!(version_from_redirect(StatusCode::FOUND, None).is_err());
     }
 }
