@@ -323,12 +323,17 @@ pub(crate) fn verified(url: &str, name: &str, checksum_suffix: &str) -> Result<V
         .map_err(|_| fail("Invalid checksum text."))?;
     let expected = checksum_entry(&checksum, name)?;
     let body = download(url)?;
-    if format!("{:x}", Sha256::digest(&body)) != expected {
+    check_digest(name, &body, &expected)?;
+    Ok(body)
+}
+
+fn check_digest(name: &str, body: &[u8], expected: &str) -> Result<()> {
+    if format!("{:x}", Sha256::digest(body)) != expected {
         return Err(fail(format!(
             "SHA256 verification failed for {name}; nothing was installed."
         )));
     }
-    Ok(body)
+    Ok(())
 }
 pub(crate) fn executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -377,6 +382,14 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_changed_release_bytes() {
+        let name = "musicdl-test";
+        let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(check_digest(name, b"hello", hash).is_ok());
+        assert!(check_digest(name, b"Hello", hash).is_err());
+    }
     #[test]
     fn checksum_requires_exact_artifact() {
         assert!(checksum_entry(&format!("{}  uv.zip", "a".repeat(64)), "uv.zip").is_ok());

@@ -57,7 +57,7 @@ When the dashboard shows a newer version, close MusicDL and run:
 musicdl update
 ```
 
-MusicDL downloads the latest stable build from [GitHub Releases](https://github.com/yklucz/MusicDL/releases/latest). Your settings, downloads, library, and queue stay in place. If you previously built MusicDL from source, run the installation command above once to switch to release updates.
+MusicDL downloads the latest stable build from [GitHub Releases](https://github.com/yklucz/MusicDL/releases/latest). Your settings, downloads, library, and queue stay in place. If an older MusicDL version reports a GitHub API rate limit, run the one-command installer above to upgrade. If you previously built MusicDL from source, run the installation command above once to switch to release updates.
 
 ## Uninstall
 
