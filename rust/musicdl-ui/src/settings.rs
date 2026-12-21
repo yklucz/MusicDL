@@ -46,15 +46,19 @@ pub(crate) enum Field {
     DownloadDirectory,
     FilenameTemplate,
     PlaylistFolders,
+    DiscordPresence,
+    DiscordApplicationId,
 }
 
-pub(crate) const FIELDS: [Field; 6] = [
+pub(crate) const FIELDS: [Field; 8] = [
     Field::Format,
     Field::Theme,
     Field::Concurrency,
     Field::DownloadDirectory,
     Field::FilenameTemplate,
     Field::PlaylistFolders,
+    Field::DiscordPresence,
+    Field::DiscordApplicationId,
 ];
 
 impl Field {
@@ -66,6 +70,8 @@ impl Field {
             Self::DownloadDirectory => "Download directory",
             Self::FilenameTemplate => "Filename template",
             Self::PlaylistFolders => "Playlist folders",
+            Self::DiscordPresence => "Discord presence",
+            Self::DiscordApplicationId => "Discord Application ID",
         }
     }
 
@@ -77,6 +83,15 @@ impl Field {
             Self::DownloadDirectory => config.downloads_dir.clone(),
             Self::FilenameTemplate => config.filename_template.clone(),
             Self::PlaylistFolders => if config.playlist_folders { "On" } else { "Off" }.into(),
+            Self::DiscordPresence if !config.discord_presence => "Off".into(),
+            Self::DiscordPresence if config.discord_application_id.is_none() => {
+                "Set up with an Application ID".into()
+            }
+            Self::DiscordPresence => "On".into(),
+            Self::DiscordApplicationId => config
+                .discord_application_id
+                .clone()
+                .unwrap_or_else(|| "Optional".into()),
         }
     }
 
@@ -105,6 +120,18 @@ impl Field {
                 "Use folders for playlists and albums?",
                 choices(&[("yes", "On"), ("no", "Off")]),
                 if config.playlist_folders { "yes" } else { "no" }.into(),
+            ),
+            Self::DiscordPresence => (
+                PromptKind::Confirm,
+                "Share now playing with Discord Desktop?",
+                choices(&[("yes", "On"), ("no", "Off")]),
+                if config.discord_presence { "yes" } else { "no" }.into(),
+            ),
+            Self::DiscordApplicationId => (
+                PromptKind::Text,
+                "Enter your public Application ID from the Discord Developer Portal, or leave blank.",
+                Vec::new(),
+                config.discord_application_id.clone().unwrap_or_default(),
             ),
             Self::Concurrency => (
                 PromptKind::Text,
@@ -141,6 +168,12 @@ impl Field {
             }
             (Self::PlaylistFolders, PromptReply::Confirm(value)) => {
                 json!({ "playlistFolders": value })
+            }
+            (Self::DiscordPresence, PromptReply::Confirm(value)) => {
+                json!({ "discordPresence": value })
+            }
+            (Self::DiscordApplicationId, PromptReply::Text(value)) => {
+                json!({ "discordApplicationId": value })
             }
             _ => return Err(Error::new("CONFIG", "Invalid settings input.")),
         })

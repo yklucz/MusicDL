@@ -4,12 +4,12 @@ use crate::{
     modal::{Modal, PromptKind},
     player::{Audition, PlayerFocus},
     settings::FIELDS,
-    tune::{BANDS, preset_name},
+    tune::{LAYOUT_ROW, preset_name},
 };
 use musicdl_core::{
     safety::{clean_text, redact},
     store::now_ms,
-    types::Job,
+    types::{EqBands, Job},
 };
 use musicdl_media::{
     lyrics::{PlaybackLyrics, current_line},
@@ -20,10 +20,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Sparkline,
-        Wrap,
+        Axis, Block, BorderType, Borders, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem,
+        ListState, Paragraph, Sparkline, Wrap,
     },
 };
 use tui_input::Input;
@@ -271,10 +272,14 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
             DownloadFocus::Recent => "↑ ↓ select · Enter details · Esc input",
         },
         Tab::Tune => {
-            if state.tune.export.is_some() {
+            if state.tune.preset_picker.is_some() {
+                "↑ ↓ choose preset · Enter apply · Esc cancel"
+            } else if state.tune.export.is_some() {
                 "x cancel export · o original · p tuned preview"
+            } else if state.tune.field == LAYOUT_ROW {
+                "Enter switch layout and reset gains · s save for downloads"
             } else {
-                "Tab field · ← → adjust · s save downloads · o original · p tuned · a player EQ · e export"
+                "↑ ↓ field · ← → adjust · Enter pick · r reset EQ · s save · o original · p tuned · a player EQ · e export"
             }
         }
         Tab::Player if state.filtering => "Type to filter · Enter done · Esc close search",
@@ -649,11 +654,28 @@ fn speed_text(bytes: f64) -> String {
 
 fn tune(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
     let tune = &state.tune;
+    if let Some(picker) = &tune.preset_picker {
+        let area = panel(frame, area, " Tune audio ", theme, true);
+        let [title, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+        prompt_fields(frame, title, body, picker, theme.accent);
+        return;
+    }
     let [form, info] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(if area.height >= 13 { 3 } else { 1 }),
     ])
     .areas(area);
+    let bands = tune.options.equalizer.gains;
+    let form = if form.width >= 76 && form.height >= 10 {
+        let [controls, graph] =
+            Layout::horizontal([Constraint::Percentage(53), Constraint::Percentage(47)])
+                .areas(form);
+        eq_graph(frame, graph, bands, theme);
+        controls
+    } else {
+        form
+    };
     let form = panel(frame, form, " Tune audio ", theme, true);
     let track = tune.track.as_ref().map_or_else(
         || "Enter to choose a track".into(),
@@ -671,12 +693,21 @@ fn tune(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
         format!("Output format  {}", tune.options.format.to_uppercase()),
         format!("Bitrate target {bitrate}"),
         format!("EQ preset      {}", preset_name(tune.options.equalizer)),
+        format!(
+            "EQ layout      {}",
+            match bands {
+                EqBands::Legacy(_) => "Five bands (legacy)",
+                EqBands::Six(_) => "Six bands",
+            }
+        ),
     ];
     rows.extend(
-        BANDS
+        bands
+            .frequencies()
             .iter()
-            .zip(tune.options.equalizer.gains)
-            .map(|(label, gain)| {
+            .zip(bands.gains())
+            .map(|(&frequency, &gain)| {
+                let label = format!("{} Hz", frequency);
                 let marker = ((i16::from(gain) + 12) / 2) as usize;
                 let slider = (0..=12)
                     .map(|index| if index == marker { '●' } else { '─' })
@@ -717,7 +748,7 @@ fn tune(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
             result.codec.to_uppercase(),
             result.bitrate
         )
-    } else if tune.options.format == "original" && tune.options.equalizer.gains != [0; 5] {
+    } else if tune.options.format == "original" && !bands.is_flat() {
         "Choose an encoded format to export EQ.".into()
     } else {
         String::new()
@@ -729,6 +760,50 @@ fn tune(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
         ])
         .style(Style::default().fg(theme.muted)),
         info,
+    );
+}
+
+fn eq_graph(frame: &mut Frame<'_>, area: Rect, bands: EqBands, theme: Theme) {
+    let points: Vec<_> = bands
+        .gains()
+        .iter()
+        .enumerate()
+        .map(|(index, &gain)| (index as f64, f64::from(gain)))
+        .collect();
+    let labels: Vec<_> = bands
+        .frequencies()
+        .iter()
+        .map(|&hz| {
+            if hz >= 1_000 {
+                format!("{}k", f32::from(hz) / 1_000.0)
+            } else {
+                hz.to_string()
+            }
+        })
+        .collect();
+    let area = panel(frame, area, " EQ curve ", theme, false);
+    let bounds = [0.0, (points.len() - 1) as f64];
+    let zero = [(bounds[0], 0.0), (bounds[1], 0.0)];
+    frame.render_widget(
+        Chart::new(vec![
+            Dataset::default()
+                .data(&zero)
+                .graph_type(GraphType::Line)
+                .marker(Marker::Braille)
+                .style(Style::default().fg(theme.border)),
+            Dataset::default()
+                .data(&points)
+                .graph_type(GraphType::Line)
+                .marker(Marker::Braille)
+                .style(theme.emphasis()),
+        ])
+        .x_axis(Axis::default().bounds(bounds).labels(labels))
+        .y_axis(
+            Axis::default()
+                .bounds([-12.0, 12.0])
+                .labels(["-12", "0", "+12"]),
+        ),
+        area,
     );
 }
 

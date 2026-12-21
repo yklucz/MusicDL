@@ -20,6 +20,13 @@ pub struct Settings {
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuning: Option<AudioTuning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_application_id: Option<String>,
+    #[serde(
+        default = "discord_presence_default",
+        skip_serializing_if = "is_enabled"
+    )]
+    pub discord_presence: bool,
     pub filename_template: String,
     pub structure: String,
     pub concurrency: u32,
@@ -36,6 +43,23 @@ pub struct Settings {
 
 fn playlist_folders_default() -> bool {
     true
+}
+
+fn discord_presence_default() -> bool {
+    true
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
+pub fn discord_application_id(value: &str) -> Option<&str> {
+    let id = value.trim();
+    ((17..=20).contains(&id.len())
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && id.parse::<u64>().is_ok())
+    .then_some(id)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +93,8 @@ pub fn defaults(home: impl AsRef<Path>) -> Settings {
         ],
         format: "mp3".into(),
         tuning: None,
+        discord_application_id: None,
+        discord_presence: true,
         filename_template: "{title} - {artist}".into(),
         structure: "flat".into(),
         concurrency: 3,
@@ -237,7 +263,11 @@ pub fn validate_settings(mut value: Value) -> Result<Settings> {
         }
     }
     if let Some(tuning) = &settings.tuning
-        && (tuning.gains.iter().any(|gain| !(-12..=12).contains(gain))
+        && (tuning
+            .gains
+            .gains()
+            .iter()
+            .any(|gain| !(-12..=12).contains(gain))
             || tuning.bitrate_kbps.is_some_and(|rate| {
                 !["mp3", "m4a", "opus"]
                     .iter()
@@ -246,6 +276,18 @@ pub fn validate_settings(mut value: Value) -> Result<Settings> {
     {
         return Err(invalid("tuning: invalid bitrate target or EQ gain".into()));
     }
+    settings.discord_application_id = settings
+        .discord_application_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            discord_application_id(value)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    invalid("discordApplicationId: enter a public Discord Application ID".into())
+                })
+        })
+        .transpose()?;
     let template = &settings.filename_template;
     if template
         .chars()
@@ -338,6 +380,46 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_audio_and_optional_discord_settings_round_trip() -> Result<()> {
+        use crate::types::EqBands;
+        let profile = tempfile::tempdir()?;
+        let mut config = serde_json::to_value(defaults(profile.path()))?;
+        assert!(config.get("discordApplicationId").is_none());
+        assert!(config.get("discordPresence").is_none());
+        config["tuning"] = serde_json::json!({"bitrateKbps": 320, "gains": [6, 2, 0, 0, 0]});
+        let old = validate_settings(config.clone())?;
+        assert_eq!(
+            old.tuning.as_ref().unwrap().gains,
+            EqBands::Legacy([6, 2, 0, 0, 0])
+        );
+        assert_eq!(serde_json::to_value(&old)?["tuning"], config["tuning"]);
+        assert!(old.discord_presence && old.discord_application_id.is_none());
+
+        config["tuning"]["gains"] = serde_json::json!([6, 2, 0, 0, 0, 1]);
+        config["discordApplicationId"] = serde_json::json!(" 123456789012345678 ");
+        config["discordPresence"] = serde_json::json!(false);
+        let edited = validate_settings(config.clone())?;
+        assert_eq!(
+            edited.tuning.unwrap().gains,
+            EqBands::Six([6, 2, 0, 0, 0, 1])
+        );
+        assert_eq!(
+            edited.discord_application_id.as_deref(),
+            Some("123456789012345678")
+        );
+        assert!(!edited.discord_presence);
+        config["discordApplicationId"] = serde_json::json!(" ");
+        assert!(
+            validate_settings(config.clone())?
+                .discord_application_id
+                .is_none()
+        );
+        config["discordApplicationId"] = serde_json::json!("not-an-id");
+        assert!(validate_settings(config).is_err());
+        Ok(())
+    }
 
     #[test]
     fn platform_paths_keep_existing_locations_and_environment_precedence() -> Result<()> {

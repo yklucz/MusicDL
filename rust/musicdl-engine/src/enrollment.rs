@@ -329,7 +329,7 @@ fn insert_jobs(
                     .download_options
                     .as_ref()
                     .and_then(|options| options.tuning.as_ref())
-                    == Some(&requested)
+                    .is_some_and(|tuning| tuning.matches_encoding(&requested))
                 && (!track.is_spotify_text_entry()
                     || (job.track.album == track.album
                         && job

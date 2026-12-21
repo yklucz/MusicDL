@@ -50,25 +50,45 @@ pub struct ProcessedAudio {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Equalizer {
-    /// Gain in dB at 80, 250, 1000, 4000, and 10000 Hz.
-    pub gains: [i8; 5],
+    pub gains: musicdl_core::types::EqBands,
 }
 
 impl Equalizer {
     pub fn filter(&self) -> Result<Option<String>> {
-        if self.gains.iter().any(|gain| !(-12..=12).contains(gain)) {
+        let gains = self.gains.gains();
+        if gains.iter().any(|gain| !(-12..=12).contains(gain)) {
             return Err(Error::new("EQUALIZER", "EQ gains must be within ±12 dB."));
         }
-        if *self == Self::default() {
+        if self.gains.is_flat() {
             return Ok(None);
         }
 
         let mut filters = Vec::new();
-        let boost = self.gains.into_iter().max().unwrap_or(0);
+        let boost = gains.iter().copied().max().unwrap_or(0);
         if boost > 0 {
-            filters.push(format!("volume=-{boost}dB:precision=double"));
+            if matches!(self.gains, musicdl_core::types::EqBands::Six(_)) {
+                // FFmpeg bypasses bands at and above Nyquist. Such bands
+                // shouldn't reduce the entire track's level for headroom.
+                let supported_boost = self
+                    .gains
+                    .frequencies()
+                    .iter()
+                    .zip(gains)
+                    .filter(|&(_, &gain)| gain > 0)
+                    .fold("0".to_owned(), |expr, (&frequency, &gain)| {
+                        format!(
+                            "max({expr},{gain}*gt(sample_rate,{}))",
+                            u32::from(frequency) * 2
+                        )
+                    });
+                filters.push(format!(
+                    "volume='pow(10,-{supported_boost}/20)':precision=double"
+                ));
+            } else {
+                filters.push(format!("volume=-{boost}dB:precision=double"));
+            }
         }
-        for (frequency, gain) in [80, 250, 1000, 4000, 10000].into_iter().zip(self.gains) {
+        for (&frequency, &gain) in self.gains.frequencies().iter().zip(gains) {
             if gain != 0 {
                 filters.push(format!("equalizer=f={frequency}:t=q:w=1:g={gain}:r=f64"));
             }
@@ -1047,12 +1067,13 @@ fn encode_picture_block(image: &[u8], mime: &[u8], width: u32, height: u32) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use musicdl_core::types::EqBands;
 
     #[test]
     fn flat_eq_skips_filters_and_active_eq_leaves_headroom() {
         assert_eq!(Equalizer::default().filter().unwrap(), None);
         let filter = Equalizer {
-            gains: [2, -3, 6, -12, 12],
+            gains: EqBands::Legacy([2, -3, 6, -12, 12]),
         }
         .filter()
         .unwrap()
@@ -1063,7 +1084,7 @@ mod tests {
         }
         assert!(filter.ends_with("alimiter=limit=0.95:level=0:latency=1"));
         let cuts = Equalizer {
-            gains: [0, 0, -6, 0, 0],
+            gains: EqBands::Legacy([0, 0, -6, 0, 0]),
         }
         .filter()
         .unwrap()
@@ -1073,7 +1094,7 @@ mod tests {
         for gain in [-13, 13] {
             assert_eq!(
                 Equalizer {
-                    gains: [gain, 0, 0, 0, 0],
+                    gains: EqBands::Legacy([gain, 0, 0, 0, 0]),
                 }
                 .filter()
                 .unwrap_err()
@@ -1081,6 +1102,96 @@ mod tests {
                 "EQUALIZER"
             );
         }
+    }
+
+    #[test]
+    fn stored_jobs_keep_their_eq_layout_and_compare_by_encoding() {
+        use musicdl_core::types::{AudioTuning, JobDownloadOptions};
+        let tuning = |gains| {
+            serde_json::from_value::<JobDownloadOptions>(
+                serde_json::json!({"tuning": {"bitrateKbps": 320, "gains": gains}}),
+            )
+            .unwrap()
+            .tuning
+            .unwrap()
+        };
+        let old = tuning(serde_json::json!([6, 2, 0, 0, 0]));
+        let new = tuning(serde_json::json!([6, 2, 0, 0, 0, 0]));
+        let filter = |tuning: &AudioTuning| {
+            TuneOptions::from_tuning("mp3", tuning)
+                .equalizer
+                .filter()
+                .unwrap()
+                .unwrap()
+        };
+        assert!(filter(&old).contains("equalizer=f=80:"));
+        assert!(filter(&new).contains("equalizer=f=60:"));
+        assert!(!old.matches_encoding(&new));
+        assert!(
+            tuning(serde_json::json!([0, 0, 0, 0, 0]))
+                .matches_encoding(&AudioTuning::defaults("mp3"))
+        );
+
+        let all_bands = tuning(serde_json::json!([1, -2, 3, -4, 5, -6]));
+        let new_filter = filter(&all_bands);
+        for (frequency, gain) in [
+            (60, 1),
+            (150, -2),
+            (400, 3),
+            (1000, -4),
+            (2400, 5),
+            (15000, -6),
+        ] {
+            assert!(new_filter.contains(&format!("equalizer=f={frequency}:t=q:w=1:g={gain}:")));
+        }
+    }
+
+    #[test]
+    fn six_band_headroom_ignores_boosts_above_the_source_bandwidth() {
+        let filter = Equalizer {
+            gains: EqBands::Six([0, 0, 0, 0, 0, 6]),
+        }
+        .filter()
+        .unwrap()
+        .unwrap();
+        let measure = |sample_rate, filter: Option<&str>| {
+            let mut command = std::process::Command::new("ffmpeg");
+            command.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=f=500:r={sample_rate}:d=0.2"),
+            ]);
+            if let Some(filter) = filter {
+                command.args(["-af", filter]);
+            }
+            let result = command.args(["-f", "f32le", "pipe:1"]).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let (frames, trailing) = result.stdout.as_chunks::<4>();
+            assert!(trailing.is_empty());
+            let samples: Vec<_> = frames
+                .iter()
+                .map(|&bytes| f64::from(f32::from_le_bytes(bytes)))
+                .collect();
+            let centered = &samples[300..samples.len() - 300];
+            (centered.iter().map(|value| value * value).sum::<f64>() / centered.len() as f64).sqrt()
+        };
+        let narrow = measure(16_000, Some(&filter)) / measure(16_000, None);
+        assert!(
+            (narrow - 1.0).abs() < 0.01,
+            "narrow source volume ratio: {narrow}"
+        );
+        let wide = measure(48_000, Some(&filter)) / measure(48_000, None);
+        assert!(
+            (wide - 10_f64.powf(-6.0 / 20.0)).abs() < 0.01,
+            "wide source volume ratio: {wide}"
+        );
     }
 
     #[test]
@@ -1120,7 +1231,7 @@ mod tests {
             options.bitrate_kbps = Some(1);
             assert_eq!(args_for(&options).unwrap_err().code, "BITRATE");
             options.bitrate_kbps = None;
-            options.equalizer.gains[0] = 2;
+            options.equalizer.gains.gains_mut()[0] = 2;
             let args = args_for(&options).unwrap();
             assert_eq!(&args[0..2], ["-c:a", codec]);
             assert!(args.iter().any(|arg| arg == "-af"));
@@ -1134,7 +1245,7 @@ mod tests {
         };
         assert!(matches!(options.encoding(), Err(error) if error.code == "BITRATE"));
         options.bitrate_kbps = None;
-        options.equalizer.gains[0] = 3;
+        options.equalizer.gains.gains_mut()[0] = 3;
         assert!(matches!(options.encoding(), Err(error) if error.code == "FORMAT"));
     }
 }

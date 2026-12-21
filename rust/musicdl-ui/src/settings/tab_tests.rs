@@ -148,7 +148,7 @@ async fn media_tool_results_stay_in_settings() -> Result<()> {
         },
     )?;
     press(&mut dashboard, KeyCode::F(4));
-    for _ in 0..6 {
+    for _ in super::FIELDS {
         press(&mut dashboard, KeyCode::Down);
     }
     press(&mut dashboard, KeyCode::Enter);
@@ -206,6 +206,71 @@ async fn tune_follows_a_settings_format_change_until_edited() -> Result<()> {
     press(&mut dashboard, KeyCode::F(2));
     assert!(render(&dashboard, 80, 22).contains("Output format  OPUS"));
     assert_eq!(load_settings(&app.paths)?.format, "mp3");
+    dashboard.shutdown().await?;
+    app.close().await
+}
+
+#[tokio::test]
+async fn picks_a_six_band_preset_plots_and_saves_it() -> Result<()> {
+    use musicdl_core::types::EqBands;
+    let root = tempfile::tempdir()?;
+    let (mut dashboard, app) = fixture(root.path())?;
+    press(&mut dashboard, KeyCode::F(2));
+    let wide = render(&dashboard, 100, 24);
+    assert!(wide.contains("EQ curve"));
+    assert!(wide.contains("15000 Hz") && wide.contains("Six bands"));
+    for _ in 0..3 {
+        press(&mut dashboard, KeyCode::Down);
+    }
+    press(&mut dashboard, KeyCode::Enter);
+    assert!(render(&dashboard, 65, 24).contains("Acoustic"));
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    assert!(render(&dashboard, 65, 24).contains("EQ preset      Acoustic"));
+    press(&mut dashboard, KeyCode::Char('s'));
+    assert!(matches!(
+        load_settings(&app.paths)?.tuning.unwrap().gains,
+        EqBands::Six(_)
+    ));
+    press(&mut dashboard, KeyCode::Char('r'));
+    assert!(render(&dashboard, 65, 24).contains("EQ preset      Flat"));
+    dashboard.shutdown().await?;
+    app.close().await
+}
+
+#[tokio::test]
+async fn discord_settings_accept_only_an_optional_public_id() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut dashboard, app) = fixture(root.path())?;
+    press(&mut dashboard, KeyCode::F(4));
+    for _ in 0..super::FIELDS.len() - 1 {
+        press(&mut dashboard, KeyCode::Down);
+    }
+    press(&mut dashboard, KeyCode::Enter);
+    dashboard.handle(Event::Paste("not-an-id".into()));
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    assert!(
+        dashboard
+            .message()
+            .contains("public Discord Application ID")
+    );
+    assert!(app.settings()?.discord_application_id.is_none());
+    press(&mut dashboard, KeyCode::Esc);
+    press(&mut dashboard, KeyCode::Enter);
+    dashboard.handle(Event::Paste("123456789012345678".into()));
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    assert_eq!(
+        load_settings(&app.paths)?.discord_application_id.as_deref(),
+        Some("123456789012345678")
+    );
+    press(&mut dashboard, KeyCode::Up);
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    assert!(!load_settings(&app.paths)?.discord_presence);
     dashboard.shutdown().await?;
     app.close().await
 }
