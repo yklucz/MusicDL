@@ -50,7 +50,7 @@ impl Modal {
     pub fn handle(&mut self, event: &Event) -> Option<Result<PromptReply>> {
         if let Event::Paste(text) = event {
             if self.kind == PromptKind::Text {
-                append_paste(&mut self.input, text);
+                insert_paste(&mut self.input, text);
             }
             return None;
         }
@@ -115,19 +115,42 @@ impl Modal {
     }
 }
 
-pub fn append_paste(input: &mut Input, text: &str) {
-    let mut value = input.value().to_owned();
+pub fn insert_paste(input: &mut Input, text: &str) {
+    let existing = input.value();
+    let mut cursor = input.cursor();
+    let offset = existing
+        .char_indices()
+        .nth(cursor)
+        .map_or(existing.len(), |(offset, _)| offset);
+    let mut value = String::with_capacity(existing.len() + text.len());
+    value.push_str(&existing[..offset]);
     let mut newline = false;
     for ch in text.chars() {
         if ch == '\r' || ch == '\n' {
             if !newline {
                 value.push(' ');
+                cursor += 1;
             }
             newline = true;
         } else {
             value.push(ch);
+            cursor += 1;
             newline = false;
         }
     }
-    *input = Input::new(value);
+    value.push_str(&existing[offset..]);
+    *input = std::mem::take(input).with_value(value).with_cursor(cursor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_inserts_at_the_unicode_cursor_and_advances_it() {
+        let mut input = Input::new("Été/Songs".into()).with_cursor(4);
+        insert_paste(&mut input, "新曲\r\nLive/");
+        assert_eq!(input.value(), "Été/新曲 Live/Songs");
+        assert_eq!(input.cursor(), 12);
+    }
 }

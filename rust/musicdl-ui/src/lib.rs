@@ -8,6 +8,7 @@ mod downloads;
 pub mod modal;
 mod player;
 mod render;
+mod settings;
 mod terminal;
 mod tune;
 

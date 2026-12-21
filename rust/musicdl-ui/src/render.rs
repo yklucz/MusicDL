@@ -3,6 +3,7 @@ use crate::{
     downloads::{DownloadFocus, active_jobs, queued_jobs, recent_rate},
     modal::{Modal, PromptKind},
     player::{Audition, PlayerFocus},
+    settings::FIELDS,
     tune::{BANDS, preset_name},
 };
 use musicdl_core::{
@@ -17,7 +18,7 @@ use musicdl_media::{
 use musicdl_playback::PlaybackStatus;
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Margin, Rect},
+    layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -70,24 +71,40 @@ pub(crate) fn input(frame: &mut Frame<'_>, area: Rect, value: &Input, focused: b
 }
 
 pub(crate) fn modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, accent: Color) {
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(2),
-        ])
-        .split(area);
+    let [title, body, help] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    prompt_fields(frame, title, body, modal, accent);
+    let prefix = if modal.kind == PromptKind::Multiselect {
+        format!(
+            "{} selected · Space toggle · a all · ",
+            modal.selected.len()
+        )
+    } else {
+        String::new()
+    };
+    frame.render_widget(
+        Paragraph::new(format!("{prefix}↑ ↓ choose · Enter confirm · Esc cancel"))
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: false }),
+        help,
+    );
+}
+
+fn prompt_fields(frame: &mut Frame<'_>, title: Rect, body: Rect, modal: &Modal, accent: Color) {
     frame.render_widget(
         Paragraph::new(clean_text(&modal.message))
             .style(Style::default().add_modifier(Modifier::BOLD))
             .wrap(Wrap { trim: false }),
-        layout[0],
+        title,
     );
     if modal.kind == PromptKind::Text {
-        input(frame, layout[1], &modal.input, true);
+        input(frame, body, &modal.input, true);
     } else {
-        let rows = layout[1].height.max(1) as usize;
+        let rows = body.height.max(1) as usize;
         let start = modal.cursor.saturating_sub(rows - 1);
         let items = modal
             .options
@@ -124,22 +141,8 @@ pub(crate) fn modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, accent: Co
                 })
             })
             .collect::<Vec<_>>();
-        frame.render_widget(List::new(items), layout[1]);
+        frame.render_widget(List::new(items), body);
     }
-    let prefix = if modal.kind == PromptKind::Multiselect {
-        format!(
-            "{} selected · Space toggle · a all · ",
-            modal.selected.len()
-        )
-    } else {
-        String::new()
-    };
-    frame.render_widget(
-        Paragraph::new(format!("{prefix}↑ ↓ choose · Enter confirm · Esc cancel"))
-            .style(Style::default().fg(Color::DarkGray))
-            .wrap(Wrap { trim: false }),
-        layout[2],
-    );
 }
 
 pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
@@ -212,14 +215,16 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
         ]),
         title,
     );
-    let mut tabs = Tab::ALL
+    let tabs = Tab::ALL
         .iter()
         .enumerate()
         .map(|(index, tab)| {
             let label = if region.width >= 48 {
                 format!(" F{} {} ", index + 1, tab.name())
-            } else {
+            } else if region.width >= 35 {
                 format!(" {} ", tab.name())
+            } else {
+                format!(" F{} ", index + 1)
             };
             Span::styled(
                 label,
@@ -234,18 +239,13 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
             )
         })
         .collect::<Vec<_>>();
-    if region.width >= 48 {
-        tabs.push(Span::styled(
-            "  F4 Settings",
-            Style::default().fg(theme.muted),
-        ));
-    }
     frame.render_widget(Line::from(tabs), nav);
 
     match state.tab {
         Tab::Downloads => downloads(frame, content, state, theme),
         Tab::Tune => tune(frame, content, state, theme),
         Tab::Player => player(frame, content, state, theme),
+        Tab::Settings => settings(frame, content, state, theme),
     }
     frame.render_widget(Paragraph::new(notices), notices_area);
     if let Some(track) = mini {
@@ -287,6 +287,23 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
                 "Space play/pause · [ ] tracks · ← → seek · –/+ volume · s stop"
             }
         },
+        Tab::Settings if state.settings.editor.is_some() => {
+            if state.busy {
+                "Saving settings…"
+            } else if state
+                .settings
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.kind == PromptKind::Text)
+            {
+                "Enter save · Esc cancel"
+            } else {
+                "↑ ↓ choose · Enter save · Esc cancel"
+            }
+        }
+        Tab::Settings if state.settings.checks.is_some() => "↑ ↓ select · Esc back",
+        Tab::Settings if state.settings.checking => "",
+        Tab::Settings => "↑ ↓ select · Enter edit or run",
     };
     frame.render_widget(
         Paragraph::new(help)
@@ -302,6 +319,48 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
         frame.render_widget(Clear, popup);
         let inner = panel(frame, popup, "MusicDL", theme, true);
         modal(frame, inner, &request.modal, theme.accent);
+    }
+}
+
+fn settings(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
+    let page = &state.settings;
+    let area = panel(frame, area, " Settings ", theme, true);
+    if let Some(editor) = &page.editor {
+        let [title, body] = Layout::vertical([
+            Constraint::Length(if area.height >= 5 { 2 } else { 1 }),
+            Constraint::Min(1),
+        ])
+        .areas(area);
+        prompt_fields(frame, title, body, editor, theme.accent);
+    } else if page.checking {
+        frame.render_widget(
+            Paragraph::new("Checking media tools…").style(theme.emphasis()),
+            area,
+        );
+    } else if let Some(checks) = &page.checks {
+        browse_rows(
+            frame,
+            area,
+            checks.iter().map(|check| {
+                let status = if check.ok { "✓" } else { "✗" };
+                format!("{status} {} · {}", check.name, redact(&check.detail))
+            }),
+            Some(page.check_row),
+            theme,
+            "No tool check results",
+        );
+    } else {
+        let rows = FIELDS
+            .iter()
+            .map(|field| {
+                format!(
+                    "{} · {}",
+                    field.label(),
+                    field.value(&state.snapshot.settings)
+                )
+            })
+            .chain(std::iter::once("Check media tools".into()));
+        browse_rows(frame, area, rows, Some(page.row), theme, "");
     }
 }
 

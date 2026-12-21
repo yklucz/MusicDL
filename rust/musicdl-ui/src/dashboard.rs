@@ -2,8 +2,9 @@ use crate::{
     artwork::{Artwork, embedded_cover},
     broker::{PromptBroker, PromptRequest, UiEvent},
     downloads::{DownloadFocus, Downloads, move_row},
-    modal::{Modal, append_paste},
+    modal::{Modal, insert_paste},
     player::{Audition, Player, PlayerFocus},
+    settings::{FIELDS, SettingsPage},
     terminal::TerminalGuard,
     tune::{EXCERPT_SECONDS, PreparedPreview, TRACK_ROW, Tune, preset_name},
 };
@@ -43,14 +44,16 @@ pub enum Tab {
     Downloads,
     Tune,
     Player,
+    Settings,
 }
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Downloads, Self::Tune, Self::Player];
+    pub const ALL: [Self; 4] = [Self::Downloads, Self::Tune, Self::Player, Self::Settings];
     pub fn name(self) -> &'static str {
         match self {
             Self::Downloads => "Downloads",
             Self::Tune => "Tune",
             Self::Player => "Player",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -79,6 +82,7 @@ pub struct Dashboard {
     pub(crate) tab: Tab,
     pub(crate) downloads: Downloads,
     pub(crate) tune: Tune,
+    pub(crate) settings: SettingsPage,
     pub(crate) player: Player,
     pub(crate) artwork: Artwork,
     pub(crate) lyrics: Option<PlaybackLyrics>,
@@ -121,6 +125,7 @@ impl Dashboard {
             tab: initial_tab,
             downloads: Downloads::default(),
             tune,
+            settings: SettingsPage::default(),
             player,
             artwork: Artwork::default(),
             lyrics: None,
@@ -335,6 +340,20 @@ impl Dashboard {
                 self.message = result.unwrap_or_else(|error| redact(&error.message));
                 self.refresh_downloads();
             }
+            UiEvent::SettingsSaved(result) => {
+                self.busy = false;
+                match result {
+                    Ok(settings) => {
+                        self.settings.editor = None;
+                        self.tune.sync_download_settings(&settings);
+                        self.snapshot.settings = settings;
+                        self.message = "Settings saved.".into();
+                        self.refresh_downloads();
+                    }
+                    Err(error) => self.message = redact(&error.message),
+                }
+            }
+            UiEvent::SettingsChecked(checks) => self.settings.show_checks(checks),
             UiEvent::Finished { result, metadata } => {
                 self.busy = false;
                 if metadata {
@@ -494,12 +513,24 @@ impl Dashboard {
             }
             return false;
         }
+        if let Event::Key(key) = &event
+            && let KeyCode::F(number @ 1..=4) = key.code
+        {
+            self.switch_to(Tab::ALL[usize::from(number - 1)]);
+            return false;
+        }
+        if self.tab == Tab::Settings && self.settings.editor.is_some() {
+            if !self.busy {
+                self.edit_setting(&event);
+            }
+            return false;
+        }
         if let Event::Paste(text) = &event {
             if self.tab == Tab::Downloads && !self.busy {
                 self.downloads.focus = DownloadFocus::Input;
-                append_paste(&mut self.downloads.input, text);
+                insert_paste(&mut self.downloads.input, text);
             } else if self.filtering {
-                append_paste(&mut self.filter, text);
+                insert_paste(&mut self.filter, text);
                 self.refresh_library();
             }
             return false;
@@ -507,20 +538,6 @@ impl Dashboard {
         let Event::Key(key) = &event else {
             return false;
         };
-        match key.code {
-            KeyCode::F(number @ 1..=3) => {
-                self.switch_to(Tab::ALL[usize::from(number - 1)]);
-                return false;
-            }
-            KeyCode::F(4) => {
-                self.work(
-                    false,
-                    settings_action(self.app.clone(), self.broker.clone()),
-                );
-                return false;
-            }
-            _ => {}
-        }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             let backward =
                 key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
@@ -529,10 +546,14 @@ impl Dashboard {
                 Tab::Downloads => self.downloads.move_focus(backward),
                 Tab::Tune => self.tune.move_focus(backward),
                 Tab::Player => self.player_focus = self.player_focus.step(backward),
+                Tab::Settings => self.settings.move_selection(backward),
             }
             return false;
         }
         if key.code == KeyCode::Esc {
+            if self.tab == Tab::Settings && self.settings.checks.take().is_some() {
+                return false;
+            }
             if self.input_pending {
                 self.app.cancel_input();
                 self.message = "Cancelling metadata retrieval…".into();
@@ -542,6 +563,7 @@ impl Dashboard {
                     Tab::Downloads => self.downloads.focus = DownloadFocus::Input,
                     Tab::Tune => self.stop_audition(),
                     Tab::Player => self.player_focus = PlayerFocus::Tracks,
+                    Tab::Settings => {}
                 }
             }
             return false;
@@ -586,6 +608,7 @@ impl Dashboard {
             Tab::Downloads => self.handle_downloads(key.code),
             Tab::Tune => self.handle_tune(key.code),
             Tab::Player => self.handle_player(key.code),
+            Tab::Settings => self.handle_settings(key.code),
         }
         false
     }
@@ -594,10 +617,80 @@ impl Dashboard {
         if self.tab == Tab::Tune && tab != Tab::Tune {
             self.stop_audition();
         }
+        if tab != Tab::Settings {
+            self.settings.editor = None;
+        }
         self.tab = tab;
         self.filtering = false;
         self.refresh_library();
         self.update_player_media();
+    }
+
+    fn handle_settings(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Up | KeyCode::Down => self.settings.move_selection(key == KeyCode::Up),
+            KeyCode::Enter
+                if !self.busy && !self.settings.checking && self.settings.checks.is_none() =>
+            {
+                self.message.clear();
+                if let Some(field) = FIELDS.get(self.settings.row) {
+                    match self.app.settings() {
+                        Ok(config) => self.settings.editor = Some(field.editor(&config)),
+                        Err(error) => self.message = redact(&error.message),
+                    }
+                } else {
+                    self.settings.checking = true;
+                    let app = self.app.clone();
+                    let config = self.snapshot.settings.clone();
+                    self.tasks.spawn(async move {
+                        UiEvent::SettingsChecked(
+                            musicdl_engine::doctor::doctor(
+                                app.runner.clone(),
+                                &config,
+                                app.operations.clone(),
+                            )
+                            .await,
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_setting(&mut self, event: &Event) {
+        let Some(reply) = self
+            .settings
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.handle(event))
+        else {
+            return;
+        };
+        let Ok(reply) = reply else {
+            self.settings.editor = None;
+            self.message.clear();
+            return;
+        };
+        match FIELDS[self.settings.row].patch(reply) {
+            Ok(patch) => {
+                self.busy = true;
+                self.message.clear();
+                let app = self.app.clone();
+                self.tasks.spawn(async move {
+                    UiEvent::SettingsSaved(
+                        tokio::task::spawn_blocking(move || {
+                            app.update_config(patch)?;
+                            app.settings()
+                        })
+                        .await
+                        .map_err(join_error)
+                        .and_then(|result| result),
+                    )
+                });
+            }
+            Err(error) => self.message = error.message,
+        }
     }
 
     fn handle_downloads(&mut self, key: KeyCode) {
@@ -796,14 +889,17 @@ impl Dashboard {
                 };
             }
             KeyCode::Char('e') => self.choose_export_destination(),
-            KeyCode::Char('s') => {
+            KeyCode::Char('s') if !self.busy => {
                 let options = &self.tune.options;
                 let result = options.validated_tuning().and_then(|tuning| {
                     self.app
                         .update_config(serde_json::json!({"format":options.format,"tuning":tuning}))
                 });
                 self.message = match result {
-                    Ok(()) => "Saved Tune settings for future downloads.".into(),
+                    Ok(()) => {
+                        self.tune.mark_saved();
+                        "Saved Tune settings for future downloads.".into()
+                    }
                     Err(error) => redact(&error.message),
                 };
             }
@@ -988,7 +1084,7 @@ impl Dashboard {
     }
 }
 
-fn choices(values: &[(&str, &str)]) -> Vec<Choice> {
+pub(crate) fn choices(values: &[(&str, &str)]) -> Vec<Choice> {
     values
         .iter()
         .map(|(value, label)| Choice {
@@ -1025,128 +1121,6 @@ async fn choose_tune_track(
         .select("Track to tune", &choices, selected.as_deref())
         .await?;
     Ok(tracks.into_iter().find(|track| track.id == id))
-}
-
-fn numeric_input(text: &str) -> Result<f64> {
-    let text = text.trim_matches(musicdl_core::safety::js_space);
-    let invalid = || Error::new("CONFIG", "Concurrency must be an integer from 1 to 8.");
-    if text.is_empty() {
-        return Ok(0.0);
-    }
-    for (prefix, radix) in [
-        ("0x", 16),
-        ("0X", 16),
-        ("0b", 2),
-        ("0B", 2),
-        ("0o", 8),
-        ("0O", 8),
-    ] {
-        if let Some(digits) = text.strip_prefix(prefix) {
-            if digits.starts_with('+') {
-                return Err(invalid());
-            }
-            return u64::from_str_radix(digits, radix)
-                .map(|number| number as f64)
-                .map_err(|_| invalid());
-        }
-    }
-    text.parse().map_err(|_| invalid())
-}
-
-async fn settings_action(app: Arc<MusicDL>, broker: Arc<PromptBroker>) -> Result<()> {
-    let option = broker
-        .select(
-            "Settings",
-            &choices(&[
-                ("format", "Output format"),
-                ("theme", "Theme"),
-                ("concurrency", "Concurrency"),
-                ("downloadsDir", "Download directory"),
-                ("filenameTemplate", "Filename template"),
-                ("playlistFolders", "Playlist folders"),
-                ("doctor", "Check media tools"),
-            ]),
-            None,
-        )
-        .await?;
-    let config = app.settings()?;
-    if option == "doctor" {
-        let checks =
-            musicdl_engine::doctor::doctor(app.runner.clone(), &config, app.operations.clone())
-                .await;
-        broker.note(
-            &checks
-                .iter()
-                .map(|check| {
-                    format!(
-                        "{} {}: {}",
-                        if check.ok { "✓" } else { "✗" },
-                        check.name,
-                        check.detail
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        return Ok(());
-    }
-    let value = match option.as_str() {
-        "format" => serde_json::Value::String(
-            broker
-                .select(
-                    "Format",
-                    &choices(&[
-                        ("mp3", "MP3"),
-                        ("m4a", "M4A"),
-                        ("opus", "OPUS"),
-                        ("flac", "FLAC"),
-                        ("original", "ORIGINAL"),
-                    ]),
-                    None,
-                )
-                .await?,
-        ),
-        "theme" => serde_json::Value::String(
-            broker
-                .select(
-                    "Theme",
-                    &choices(&[("aurora", "aurora"), ("amber", "amber"), ("mono", "mono")]),
-                    None,
-                )
-                .await?,
-        ),
-        "concurrency" => {
-            let text = broker
-                .text(
-                    "Concurrent downloads (1–8)",
-                    &config.concurrency.to_string(),
-                )
-                .await?;
-            serde_json::json!(numeric_input(&text)?)
-        }
-        "downloadsDir" => broker
-            .text("Download directory", &config.downloads_dir)
-            .await?
-            .into(),
-        "playlistFolders" => broker
-            .confirm("Use playlist and album folders?", config.playlist_folders)
-            .await?
-            .into(),
-        _ => broker
-            .text(
-                "Template: {title}, {artist}, {album}, {track}, {id}",
-                &config.filename_template,
-            )
-            .await?
-            .into(),
-    };
-    let mut patch = serde_json::Map::new();
-    patch.insert(option, value);
-    tokio::task::spawn_blocking(move || app.update_config(patch.into()))
-        .await
-        .map_err(join_error)??;
-    broker.note("Settings saved. Tool and URL-policy changes take effect on restart.");
-    Ok(())
 }
 
 async fn playlist_action(
@@ -1413,26 +1387,5 @@ async fn termination() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::numeric_input;
-
-    #[test]
-    fn numeric_editor_matches_javascript_literal_acceptance() {
-        for (text, expected) in [
-            ("0x4", 4.0),
-            ("0b10", 2.0),
-            ("0o7", 7.0),
-            ("2e0", 2.0),
-            ("", 0.0),
-        ] {
-            assert_eq!(numeric_input(text).expect("supported number"), expected);
-        }
-        for text in ["0x+4", "0x", "-0x2", "eight"] {
-            assert!(numeric_input(text).is_err());
-        }
     }
 }
