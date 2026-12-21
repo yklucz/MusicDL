@@ -33,6 +33,12 @@ pub struct AudioInfo {
 }
 
 const TUNED_COMMENT_LINE: &str = "MusicDL tuned copy [musicdl:tuned]";
+// Pad and trim the lookahead explicitly so FFmpeg 4.4 can run the same filter.
+// Its alimiter has no latency option to flush the buffer at EOF.
+const EQ_LIMITER: &str = concat!(
+    "apad=pad_dur=0.005,alimiter=limit=0.95:level=0:attack=5,",
+    "atrim=start=0.005,asetpts=PTS-STARTPTS"
+);
 
 impl AudioInfo {
     pub fn has_tuned_marker(&self) -> bool {
@@ -94,7 +100,7 @@ impl Equalizer {
             }
         }
         // Overlapping boosts can still sum above the preamp headroom.
-        filters.push("alimiter=limit=0.95:level=0:latency=1".into());
+        filters.push(EQ_LIMITER.into());
         Ok(Some(filters.join(",")))
     }
 }
@@ -1082,7 +1088,7 @@ mod tests {
         for (frequency, gain) in [(80, 2), (250, -3), (1000, 6), (4000, -12), (10000, 12)] {
             assert!(filter.contains(&format!("equalizer=f={frequency}:t=q:w=1:g={gain}:")));
         }
-        assert!(filter.ends_with("alimiter=limit=0.95:level=0:latency=1"));
+        assert!(filter.ends_with(EQ_LIMITER));
         let cuts = Equalizer {
             gains: EqBands::Legacy([0, 0, -6, 0, 0]),
         }
@@ -1147,6 +1153,39 @@ mod tests {
     }
 
     #[test]
+    fn eq_limiter_preserves_duration_and_limits_peaks_on_short_inputs() {
+        for sample_rate in [44_100, 48_000] {
+            let source = format!("aevalsrc=1.2:s={sample_rate}:d=0.002");
+            let original = render_test_pcm(&source, None);
+            let limited = render_test_pcm(&source, Some(EQ_LIMITER));
+            assert_eq!(limited.len(), original.len());
+            assert!(limited.iter().all(|sample| sample.abs() <= 0.951));
+            // Leave room for the limiter's fractional/sample rounding at EOF.
+            assert!(limited[..limited.len() - 2].iter().all(|&s| s >= 0.949));
+        }
+    }
+
+    fn render_test_pcm(source: &str, filter: Option<&str>) -> Vec<f64> {
+        let mut command = std::process::Command::new("ffmpeg");
+        command.args(["-v", "error", "-f", "lavfi", "-i", source]);
+        if let Some(filter) = filter {
+            command.args(["-af", filter]);
+        }
+        let result = command.args(["-f", "f32le", "pipe:1"]).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (frames, trailing) = result.stdout.as_chunks::<4>();
+        assert!(trailing.is_empty());
+        frames
+            .iter()
+            .map(|&bytes| f64::from(f32::from_le_bytes(bytes)))
+            .collect()
+    }
+
+    #[test]
     fn six_band_headroom_ignores_boosts_above_the_source_bandwidth() {
         let filter = Equalizer {
             gains: EqBands::Six([0, 0, 0, 0, 0, 6]),
@@ -1155,30 +1194,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let measure = |sample_rate, filter: Option<&str>| {
-            let mut command = std::process::Command::new("ffmpeg");
-            command.args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("sine=f=500:r={sample_rate}:d=0.2"),
-            ]);
-            if let Some(filter) = filter {
-                command.args(["-af", filter]);
-            }
-            let result = command.args(["-f", "f32le", "pipe:1"]).output().unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let (frames, trailing) = result.stdout.as_chunks::<4>();
-            assert!(trailing.is_empty());
-            let samples: Vec<_> = frames
-                .iter()
-                .map(|&bytes| f64::from(f32::from_le_bytes(bytes)))
-                .collect();
+            let samples = render_test_pcm(&format!("sine=f=500:r={sample_rate}:d=0.2"), filter);
             let centered = &samples[300..samples.len() - 300];
             (centered.iter().map(|value| value * value).sum::<f64>() / centered.len() as f64).sqrt()
         };
