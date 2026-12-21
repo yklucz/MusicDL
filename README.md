@@ -31,7 +31,9 @@ Run `musicdl`. Paste a YouTube, YouTube Music, or Spotify link, or enter a song 
 | **F1** | Downloads, progress, the queue, and recent activity |
 | **F2** | Format, bitrate, EQ, and audio preview |
 | **F3** | Your local library and player |
-| **F4** | Settings and dependency checks |
+| **F4** | Settings tab and dependency checks |
+
+In **Settings**, use the arrow keys to select a setting and **Enter** to edit it. Press **Enter** again to save or **Esc** to cancel.
 
 Downloads go to `~/Music/MusicDL/Downloads` by default. Collections use folders named for the playlist or album. Spotify playlist folders start under `~/Music/MusicDL` with the default settings. Change the location or turn off playlist folders in **Settings**.
 

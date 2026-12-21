@@ -46,6 +46,7 @@ pub(crate) struct PreparedPreview {
 pub(crate) struct Tune {
     pub track: Option<LibraryTrack>,
     pub options: TuneOptions,
+    saved_options: TuneOptions,
     pub field: usize,
     pub preview_task: Option<(u64, CancellationToken)>,
     pub export: Option<CancellationToken>,
@@ -56,14 +57,11 @@ pub(crate) struct Tune {
 
 impl Tune {
     pub fn new(settings: &Settings) -> Self {
-        let tuning = settings
-            .tuning
-            .clone()
-            .unwrap_or_else(|| AudioTuning::defaults(&settings.format))
-            .for_format(&settings.format);
+        let options = download_options(settings);
         Self {
             track: None,
-            options: TuneOptions::from_tuning(&settings.format, &tuning),
+            saved_options: options.clone(),
+            options,
             field: TRACK_ROW,
             preview_task: None,
             export: None,
@@ -74,11 +72,22 @@ impl Tune {
     }
 
     pub fn select_track(&mut self, track: LibraryTrack) {
-        if self.options.format == "flac" && !is_lossless(&track.codec) {
-            self.options.format = "mp3".into();
-            self.options.bitrate_kbps = None;
-        }
+        fit_options_to_track(&mut self.options, Some(&track));
         self.track = Some(track);
+    }
+
+    pub fn sync_download_settings(&mut self, settings: &Settings) {
+        let mut previous = self.saved_options.clone();
+        fit_options_to_track(&mut previous, self.track.as_ref());
+        self.saved_options = download_options(settings);
+        if self.options == previous {
+            self.options = self.saved_options.clone();
+            fit_options_to_track(&mut self.options, self.track.as_ref());
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_options = self.options.clone();
     }
 
     pub fn move_focus(&mut self, backward: bool) {
@@ -143,6 +152,22 @@ impl Tune {
         if let Some((_, cancel)) = self.preview_task.take() {
             cancel.cancel();
         }
+    }
+}
+
+fn download_options(settings: &Settings) -> TuneOptions {
+    let tuning = settings
+        .tuning
+        .clone()
+        .unwrap_or_else(|| AudioTuning::defaults(&settings.format))
+        .for_format(&settings.format);
+    TuneOptions::from_tuning(&settings.format, &tuning)
+}
+
+fn fit_options_to_track(options: &mut TuneOptions, track: Option<&LibraryTrack>) {
+    if options.format == "flac" && track.is_some_and(|track| !is_lossless(&track.codec)) {
+        options.format = "mp3".into();
+        options.bitrate_kbps = None;
     }
 }
 

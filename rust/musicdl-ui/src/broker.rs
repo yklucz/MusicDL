@@ -19,6 +19,8 @@ pub(crate) enum UiEvent {
     Metadata(Option<MetadataProgress>),
     Refresh,
     QueueAction(Result<String>),
+    SettingsSaved(Result<musicdl_core::settings::Settings>),
+    SettingsChecked(Vec<musicdl_engine::doctor::DoctorCheck>),
     Finished {
         result: Result<()>,
         metadata: bool,
