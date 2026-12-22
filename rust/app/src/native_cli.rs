@@ -754,7 +754,11 @@ async fn dispatch(
             Some(("set", args)) => {
                 let key = text(args, "key");
                 let raw = text(args, "value");
-                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+                let parsed: Value = if key == "discordApplicationId" {
+                    Value::String(raw)
+                } else {
+                    serde_json::from_str(&raw).unwrap_or(Value::String(raw))
+                };
                 let mut patch = serde_json::Map::new();
                 if let Some(tool) = key.strip_prefix("tools.") {
                     if !["ytdlp", "ffmpeg", "ffprobe"].contains(&tool) || !parsed.is_string() {
@@ -770,8 +774,9 @@ async fn dispatch(
                         .insert(tool.into(), parsed);
                     patch.insert("tools".into(), tools);
                 } else {
-                    if key == "__proto__"
-                        || serde_json::to_value(app.settings()?)?.get(&key).is_none()
+                    if !matches!(key.as_str(), "discordApplicationId" | "discordPresence")
+                        && (key == "__proto__"
+                            || serde_json::to_value(app.settings()?)?.get(&key).is_none())
                     {
                         return Err(Error::new("CONFIG", "Unknown setting."));
                     }
@@ -1194,7 +1199,7 @@ mod download_arguments {
 }
 
 #[cfg(test)]
-mod queue_status_tests {
+mod runtime_tests {
     use super::*;
     use musicdl_core::{
         settings::{AppPaths, defaults},
@@ -1202,10 +1207,7 @@ mod queue_status_tests {
     };
     use musicdl_media::process::ProcessRunner;
 
-    #[tokio::test]
-    async fn queue_returns_failure_for_a_newly_failed_playlist_export() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
+    fn fixture_app(root: &Path) -> Result<Arc<MusicDL>> {
         let paths = AppPaths {
             config: root.into(),
             state: root.into(),
@@ -1215,8 +1217,48 @@ mod queue_status_tests {
             lock: root.join("worker.lock"),
         };
         let store = Store::open(&paths.database)?;
+        Ok(MusicDL::new(
+            defaults(root),
+            paths,
+            store,
+            Arc::new(ProcessRunner),
+        ))
+    }
+
+    #[tokio::test]
+    async fn config_sets_discord_options_from_a_fresh_profile() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app = fixture_app(directory.path())?;
+        let prompts = Arc::new(CliPrompts::new());
+        for (key, value) in [
+            ("discordPresence", "false"),
+            ("discordApplicationId", "123456789012345678"),
+        ] {
+            let args = cli()
+                .try_get_matches_from(["musicdl", "config", "set", key, value])
+                .unwrap();
+            assert_eq!(dispatch(&app, prompts.clone(), &args).await?, 0);
+        }
+        assert!(!app.settings()?.discord_presence);
+        assert_eq!(
+            app.settings()?.discord_application_id.as_deref(),
+            Some("123456789012345678")
+        );
+        let clear = cli()
+            .try_get_matches_from(["musicdl", "config", "set", "discordApplicationId", ""])
+            .unwrap();
+        assert_eq!(dispatch(&app, prompts, &clear).await?, 0);
+        assert!(app.settings()?.discord_application_id.is_none());
+        app.close().await
+    }
+
+    #[tokio::test]
+    async fn queue_returns_failure_for_a_newly_failed_playlist_export() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let app = fixture_app(root)?;
         let output = root.join("fixture.m3u8");
-        let batch = store.create_download_playlist(
+        let batch = app.store.create_download_playlist(
             "Fixture",
             &[],
             &output.to_string_lossy(),
@@ -1224,8 +1266,7 @@ mod queue_status_tests {
             None,
         )?;
         // A user can delete the local playlist before its pending export finishes.
-        store.delete_playlist(&batch.playlist_id)?;
-        let app = MusicDL::new(defaults(root), paths, store, Arc::new(ProcessRunner));
+        app.store.delete_playlist(&batch.playlist_id)?;
 
         let first = run_queue(&app).await?;
         assert_eq!(app.store.download_playlists()?[0].status, "failed");

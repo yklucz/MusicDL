@@ -9,6 +9,8 @@
   "retryBaseMs": 1000,
   "largeBatchThreshold": 20,
   "theme": "aurora",
+  "discordPresence": true,
+  "discordApplicationId": null,
   "createPlaylist": false,
   "playlistFolders": true,
   "allowLocalUrls": false,

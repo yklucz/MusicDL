@@ -39,6 +39,25 @@ Downloads go to `~/Music/MusicDL/Downloads` by default. Collections use folders 
 
 Spotify links use Spotify metadata to find matching audio on YouTube. MusicDL leaves the queue unchanged when it cannot verify the complete playlist. For a hand-picked track list, use `musicdl download 'SPOTIFY_PLAYLIST_URL' --spotify-track-list ./tracks.txt`. Write one `Artist - Title` per line, optionally adding ` | 3:20` for duration or ` | 3:20 | Album` for duration and album. Download only audio you have permission to save.
 
+### Tune
+
+Press **F2**, select **EQ preset**, and press **Enter** to choose a preset. Use the arrow keys to adjust the bands and **r** to reset them to Flat. Wider terminals show the EQ graph. New curves use 60 Hz, 150 Hz, 400 Hz, 1 kHz, 2.4 kHz, and 15 kHz. Saved five-band settings and queued downloads keep their original frequencies. To start a different layout, select **EQ layout** and press **Enter**. Switching layouts resets the current draft to Flat.
+
+Press **o** for the original preview, **p** for the tuned preview, **a** to apply EQ to the Player, or **s** to save settings for future downloads. Press **e** to export a tuned copy of a selected track.
+
+### Discord presence
+
+Discord presence is optional. It shares the current Player track, artist, album, playback time, and public artwork when available through your signed-in Discord Desktop client.
+
+1. Create an application named **MusicDL** in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. Open **General Information** and copy the public **Application ID**.
+3. In MusicDL, press **F4**, select **Discord Application ID**, paste the ID, and press **Enter** to save it. Leave **Discord presence** on to share tracks.
+4. Open Discord Desktop, sign in, and enable activity sharing. Start a track in MusicDL’s **Player** tab.
+
+The installer leaves the Application ID empty. MusicDL needs only the public ID for this feature. Turn **Discord presence** off under **F4** or clear the ID whenever you want to stop sharing. Tune previews stay private.
+
+If you already use [Lanyard](https://github.com/Phineas/lanyard#rest-api), look for the Listening activity with your application ID under `data.activities`. Discord’s [activity sharing settings](https://support.discord.com/hc/en-us/articles/7931156448919-Activity-Sharing-on-Discord-FAQ) control who can see your presence there. Lanyard can expose the activity, including the application ID, for profiles it monitors.
+
 ### Terminal shortcuts
 
 ```sh

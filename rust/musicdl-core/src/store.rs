@@ -360,6 +360,19 @@ impl Store {
     pub fn completed_job_at(&self, path: &str, format: &str) -> Result<Option<Job>> {
         self.with(|tx| tx.completed_job_at(path, format))
     }
+    pub fn completed_artwork_at(&self, path: &str, file_hash: &str) -> Result<Option<String>> {
+        self.with(|tx| {
+            one(
+                tx.connection,
+                "SELECT json_extract(track_json,'$.artworkUrl') FROM jobs
+                 WHERE status='completed' AND output_path=? AND file_hash=?
+                 ORDER BY rowid DESC LIMIT 1",
+                params![path, file_hash],
+                |row| Ok(row.get::<_, Option<String>>(0)?),
+            )
+            .map(Option::flatten)
+        })
+    }
     pub fn update_job(&self, id: &str, patch: &JobPatch) -> Result<()> {
         self.with(|tx| tx.update_job(id, patch))
     }

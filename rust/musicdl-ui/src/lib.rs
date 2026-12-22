@@ -4,6 +4,7 @@ mod artwork;
 pub mod broker;
 pub mod cli;
 pub mod dashboard;
+mod discord;
 mod downloads;
 pub mod modal;
 mod player;

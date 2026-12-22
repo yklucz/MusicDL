@@ -1,12 +1,16 @@
 use crate::{
     artwork::{Artwork, embedded_cover},
     broker::{PromptBroker, PromptRequest, UiEvent},
+    discord::Presence,
     downloads::{DownloadFocus, Downloads, move_row},
-    modal::{Modal, insert_paste},
+    modal::{Modal, PromptKind, PromptReply, insert_paste},
     player::{Audition, Player, PlayerFocus},
     settings::{FIELDS, SettingsPage},
     terminal::TerminalGuard,
-    tune::{EXCERPT_SECONDS, PreparedPreview, TRACK_ROW, Tune, preset_name},
+    tune::{
+        EXCERPT_SECONDS, LAYOUT_ROW, PRESET_ROW, PreparedPreview, TRACK_ROW, Tune, preset_name,
+        presets,
+    },
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -525,6 +529,22 @@ impl Dashboard {
             }
             return false;
         }
+        if self.tab == Tab::Tune
+            && let Some(picker) = &mut self.tune.preset_picker
+        {
+            if let Some(reply) = picker.handle(&event) {
+                self.tune.preset_picker = None;
+                if let Ok(PromptReply::Text(name)) = reply
+                    && let Some((_, gains)) = presets(self.tune.options.equalizer.gains)
+                        .iter()
+                        .find(|(preset, _)| *preset == name)
+                {
+                    self.stop_audition();
+                    self.tune.options.equalizer.gains = *gains;
+                }
+            }
+            return false;
+        }
         if let Event::Paste(text) = &event {
             if self.tab == Tab::Downloads && !self.busy {
                 self.downloads.focus = DownloadFocus::Input;
@@ -616,6 +636,7 @@ impl Dashboard {
     fn switch_to(&mut self, tab: Tab) {
         if self.tab == Tab::Tune && tab != Tab::Tune {
             self.stop_audition();
+            self.tune.preset_picker = None;
         }
         if tab != Tab::Settings {
             self.settings.editor = None;
@@ -878,6 +899,28 @@ impl Dashboard {
                 self.tasks.spawn(async move {
                     UiEvent::TuneTrack(choose_tune_track(app, broker, current).await)
                 });
+            }
+            KeyCode::Enter if self.tune.field == PRESET_ROW => {
+                let equalizer = self.tune.options.equalizer;
+                let names: Vec<_> = presets(equalizer.gains)
+                    .iter()
+                    .map(|&(name, _)| (name, name))
+                    .collect();
+                self.tune.preset_picker = Some(Modal::new(
+                    PromptKind::Select,
+                    "EQ presets".into(),
+                    choices(&names),
+                    preset_name(equalizer).into(),
+                    Vec::new(),
+                ));
+            }
+            KeyCode::Enter if self.tune.field == LAYOUT_ROW => {
+                self.stop_audition();
+                self.tune.switch_layout();
+            }
+            KeyCode::Char('r') => {
+                self.stop_audition();
+                self.tune.reset_eq();
             }
             KeyCode::Char('o' | 'p') => self.start_audition(key == KeyCode::Char('p')),
             KeyCode::Char('a') => {
@@ -1320,6 +1363,7 @@ pub async fn launch_dashboard(
 ) -> Result<()> {
     let (_guard, mut terminal) = TerminalGuard::enter()?;
     let mut dashboard = Dashboard::new(app.clone(), initial_tab)?;
+    let presence = Presence::start(app.store.clone());
     dashboard.artwork.detect_ghostty();
     dashboard.refresh();
     let cancel = app.operations.clone();
@@ -1349,6 +1393,7 @@ pub async fn launch_dashboard(
     tokio::pin!(termination);
     let result=async {
         loop {
+            presence.sync(&dashboard.snapshot.settings, &dashboard.player);
             terminal.draw(|frame|dashboard.render(frame))?;
             tokio::select! {
                 _=app.operations.cancelled()=>break,
@@ -1369,6 +1414,7 @@ pub async fn launch_dashboard(
         }
         Ok(())
     }.await;
+    presence.shutdown().await;
     let stopped = dashboard.shutdown().await;
     result.and(stopped)
 }

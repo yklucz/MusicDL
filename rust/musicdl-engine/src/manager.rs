@@ -101,7 +101,7 @@ pub(crate) fn compatible_saved_tuning(
     }) else {
         return Ok(false);
     };
-    Ok(tuning == requested && verify_hash(hash)?)
+    Ok(tuning.matches_encoding(requested) && verify_hash(hash)?)
 }
 
 pub(crate) fn compatible_format(

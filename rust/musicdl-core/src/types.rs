@@ -185,11 +185,52 @@ pub struct AudioInfo {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// The serialized array length identifies the frequency layout in settings and jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EqBands {
+    Legacy([i8; 5]),
+    Six([i8; 6]),
+}
+
+impl Default for EqBands {
+    fn default() -> Self {
+        Self::Legacy([0; 5])
+    }
+}
+
+impl EqBands {
+    pub const fn frequencies(self) -> &'static [u16] {
+        match self {
+            Self::Legacy(_) => &[80, 250, 1_000, 4_000, 10_000],
+            Self::Six(_) => &[60, 150, 400, 1_000, 2_400, 15_000],
+        }
+    }
+
+    pub fn gains(&self) -> &[i8] {
+        match self {
+            Self::Legacy(gains) => gains,
+            Self::Six(gains) => gains,
+        }
+    }
+
+    pub fn gains_mut(&mut self) -> &mut [i8] {
+        match self {
+            Self::Legacy(gains) => gains,
+            Self::Six(gains) => gains,
+        }
+    }
+
+    pub fn is_flat(self) -> bool {
+        self.gains().iter().all(|&gain| gain == 0)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct AudioTuning {
     pub bitrate_kbps: Option<u16>,
-    pub gains: [i8; 5],
+    pub gains: EqBands,
 }
 
 pub fn bitrate_choices(format: &str) -> &'static [u16] {
@@ -204,7 +245,7 @@ impl AudioTuning {
     pub fn defaults(format: &str) -> Self {
         Self {
             bitrate_kbps: (format == "mp3").then_some(320),
-            ..Self::default()
+            gains: EqBands::Six([0; 6]),
         }
     }
 
@@ -213,9 +254,14 @@ impl AudioTuning {
             .bitrate_kbps
             .filter(|rate| bitrate_choices(format).contains(rate));
         if format == "original" {
-            self.gains = [0; 5];
+            self.gains.gains_mut().fill(0);
         }
         self
+    }
+
+    pub fn matches_encoding(&self, other: &Self) -> bool {
+        self.bitrate_kbps == other.bitrate_kbps
+            && (self.gains == other.gains || (self.gains.is_flat() && other.gains.is_flat()))
     }
 }
 

@@ -54,6 +54,12 @@ pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary
     let command = launcher::install(&context, &executable, &media_bin)?;
     println!("MusicDL installed successfully at {}", command.display());
     println!("Doctor passed. Open a new terminal and run musicdl.");
+    if context.release.is_some() {
+        println!(
+            "Optional Discord presence: add your public Application ID in F4 Settings. \
+             See https://github.com/yklucz/MusicDL#discord-presence."
+        );
+    }
     Ok(Summary {
         checked: true,
         installed: true,
