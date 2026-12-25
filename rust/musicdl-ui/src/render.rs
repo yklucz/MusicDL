@@ -3,19 +3,19 @@ use crate::{
     downloads::{DownloadFocus, active_jobs, queued_jobs, recent_rate},
     modal::{Modal, PromptKind},
     player::{Audition, PlayerFocus},
-    settings::FIELDS,
+    settings::fields,
     tune::{LAYOUT_ROW, preset_name},
 };
 use musicdl_core::{
     safety::{clean_text, redact},
     store::now_ms,
-    types::{EqBands, Job},
+    types::{EqBands, Job, LibraryTrack},
 };
 use musicdl_media::{
     lyrics::{PlaybackLyrics, current_line},
     spotify::metadata_status,
 };
-use musicdl_playback::PlaybackStatus;
+use musicdl_playback::{PlaybackSnapshot, PlaybackStatus};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
@@ -23,8 +23,8 @@ use ratatui::{
     symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Axis, Block, BorderType, Borders, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem,
-        ListState, Paragraph, Sparkline, Wrap,
+        Axis, Block, BorderType, Borders, Chart, Clear, Dataset, GraphType, LineGauge, List,
+        ListItem, ListState, Paragraph, Sparkline, Wrap,
     },
 };
 use tui_input::Input;
@@ -179,8 +179,9 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
             .take(if region.height >= 24 { 3 } else { 1 })
             .map(|line| Line::styled(clean_text(line), Style::default().fg(theme.muted))),
     );
+    let snapshot = state.player.snapshot();
     let mini = if state.tab != Tab::Player {
-        state.player.track()
+        state.player.track_at(&snapshot)
     } else {
         None
     };
@@ -245,7 +246,7 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
     match state.tab {
         Tab::Downloads => downloads(frame, content, state, theme),
         Tab::Tune => tune(frame, content, state, theme),
-        Tab::Player => player(frame, content, state, theme),
+        Tab::Player => player(frame, content, state, &snapshot, theme),
         Tab::Settings => settings(frame, content, state, theme),
     }
     frame.render_widget(Paragraph::new(notices), notices_area);
@@ -254,10 +255,10 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
             Line::styled(
                 format!(
                     "{} · {} — {}  {}",
-                    playback_label(state.player.status()),
+                    playback_label(state.player.status_at(&snapshot)),
                     clean_text(&track.title),
                     clean_text(&track.artist),
-                    time(Some(state.player.position())),
+                    time(Some(state.player.position_at(&snapshot))),
                 ),
                 Style::default().fg(theme.accent),
             ),
@@ -285,12 +286,11 @@ pub(crate) fn dashboard(frame: &mut Frame<'_>, state: &Dashboard) {
         Tab::Player if state.filtering => "Type to filter · Enter done · Esc close search",
         Tab::Player => match state.player_focus {
             PlayerFocus::Tracks => {
-                "Enter play · / search · i import · d details · t tune · Tab playlists"
+                "Enter play · / search · u queue · i import · d details · t tune · Tab playlists"
             }
-            PlayerFocus::Playlists => "Enter browse · m manage playlists · Tab controls",
-            PlayerFocus::Transport => {
-                "Space play/pause · [ ] tracks · ← → seek · –/+ volume · s stop"
-            }
+            PlayerFocus::Playlists => "Enter browse · m manage playlists · u queue · Tab controls",
+            PlayerFocus::Transport => "← → seek · -/+ volume · s stop · PgUp/PgDn lyrics · u queue",
+            PlayerFocus::Queue => "↑ ↓ browse queue · u or Esc collapse · Tab library",
         },
         Tab::Settings if state.settings.editor.is_some() => {
             if state.busy {
@@ -355,7 +355,7 @@ fn settings(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) 
             "No tool check results",
         );
     } else {
-        let rows = FIELDS
+        let rows = fields(&state.snapshot.settings)
             .iter()
             .map(|field| {
                 format!(
@@ -807,23 +807,56 @@ fn eq_graph(frame: &mut Frame<'_>, area: Rect, bands: EqBands, theme: Theme) {
     );
 }
 
-fn player(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
-    if area.width >= 74 {
+fn player(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &Dashboard,
+    snapshot: &PlaybackSnapshot,
+    theme: Theme,
+) {
+    let [main, transport] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(if area.height >= 7 { 3 } else { 2 }),
+    ])
+    .areas(area);
+    let track = state.player.track_at(snapshot);
+    let playing = track.map(|track| track.id.as_str());
+    if main.width >= 78 {
         let [browser, now] =
-            Layout::horizontal([Constraint::Percentage(43), Constraint::Percentage(57)])
-                .areas(area);
-        library_browser(frame, browser, state, theme);
-        now_playing(frame, now, state, theme, true);
+            Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(66)])
+                .areas(main);
+        library_browser(frame, browser, state, playing, theme);
+        now_playing(frame, now, state, snapshot, theme);
+    } else if main.height < 7 {
+        match state.player_focus {
+            PlayerFocus::Tracks | PlayerFocus::Playlists => {
+                library_browser(frame, main, state, playing, theme);
+            }
+            PlayerFocus::Transport | PlayerFocus::Queue => {
+                now_playing(frame, main, state, snapshot, theme);
+            }
+        }
     } else {
-        let rows = if area.height >= 22 { 16 } else { 7 };
+        let rows = if state.player_focus == PlayerFocus::Queue {
+            main.height - 3
+        } else {
+            ((u32::from(main.height) * 3 / 5) as u16).max(3)
+        };
         let [now, browser] =
-            Layout::vertical([Constraint::Length(rows), Constraint::Min(2)]).areas(area);
-        now_playing(frame, now, state, theme, area.height >= 22);
-        library_browser(frame, browser, state, theme);
+            Layout::vertical([Constraint::Length(rows), Constraint::Min(2)]).areas(main);
+        now_playing(frame, now, state, snapshot, theme);
+        library_browser(frame, browser, state, playing, theme);
     }
+    player_transport(frame, transport, state, snapshot, theme);
 }
 
-fn library_browser(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: Theme) {
+fn library_browser(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &Dashboard,
+    playing: Option<&str>,
+    theme: Theme,
+) {
     let enough_space = area.height >= 11;
     let [search, main] = Layout::vertical([
         Constraint::Length(if enough_space { 3 } else { 1 }),
@@ -879,10 +912,14 @@ fn library_browser(frame: &mut Frame<'_>, area: Rect, state: &Dashboard, theme: 
         browse_rows(
             frame,
             inner,
-            state
-                .library_tracks()
-                .iter()
-                .map(|track| format!("{} — {}", track.title, track.artist)),
+            state.library_tracks().iter().map(|track| {
+                let marker = if playing == Some(track.id.as_str()) {
+                    "▶ "
+                } else {
+                    "  "
+                };
+                format!("{marker}{} — {}", track.title, track.artist)
+            }),
             (state.player_focus == PlayerFocus::Tracks).then_some(state.track_row),
             theme,
             if !state.library_ready() {
@@ -922,158 +959,288 @@ fn now_playing(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &Dashboard,
+    snapshot: &PlaybackSnapshot,
     theme: Theme,
-    show_cover: bool,
 ) {
-    let area = panel(
-        frame,
-        area,
-        " Now playing ",
-        theme,
-        state.player_focus == PlayerFocus::Transport,
-    );
-    let Some(track) = state.player.track() else {
-        frame.render_widget(
-            Paragraph::new("Choose a track and press Enter.")
-                .style(Style::default().fg(theme.muted)),
+    let area = if area.height >= 5 {
+        panel(
+            frame,
             area,
+            " Now playing ",
+            theme,
+            state.player_focus == PlayerFocus::Queue,
+        )
+    } else {
+        area
+    };
+    let track = state.player.track_at(snapshot);
+    let next = state.player.upcoming_at(snapshot);
+    let queue_rows = if state.player_queue_expanded {
+        let track_rows = if track.is_some() {
+            // Leave room for the title and current lyric, plus credits when space allows.
+            area.height.saturating_sub(2).clamp(2, 3)
+        } else {
+            1
+        };
+        let budget = area.height.saturating_sub(track_rows).max(1);
+        let limit = if state.player_focus == PlayerFocus::Queue && area.height < 9 {
+            budget
+        } else {
+            area.height.div_ceil(3).clamp(2, 9).min(budget)
+        };
+        limit
+            .min(u16::try_from(next.len().saturating_add(1).max(2)).unwrap_or(u16::MAX))
+            .min(area.height)
+    } else {
+        u16::from(!next.is_empty() && area.height >= 2)
+    };
+    let [track_area, queue] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(queue_rows)]).areas(area);
+    if let Some(track) = track {
+        let remaining = track_area.height;
+        let header_rows = if track_area.width >= 34 && remaining >= 8 {
+            (remaining / 3).clamp(4, 8)
+        } else if state.player_queue_expanded && remaining >= 2 {
+            (remaining - 1).min(3)
+        } else {
+            remaining.min(3)
+        };
+        let [header, lyrics] =
+            Layout::vertical([Constraint::Length(header_rows), Constraint::Min(0)])
+                .areas(track_area);
+        player_track_header(frame, header, state, track, theme);
+        render_lyrics(
+            frame,
+            lyrics,
+            state,
+            theme,
+            state.player.position_at(snapshot),
+            state.lyrics_track.as_deref() == Some(track.path.as_str()),
         );
+    } else {
+        frame.render_widget(
+            Line::styled("Choose a track and press Enter.", theme.muted),
+            track_area,
+        );
+    }
+    player_queue(frame, queue, state, next, theme);
+}
+
+fn player_track_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &Dashboard,
+    track: &LibraryTrack,
+    theme: Theme,
+) {
+    let info = if area.height >= 4 && area.width >= 34 {
+        let [cover, _, info] = Layout::horizontal([
+            Constraint::Length(area.height * 2),
+            Constraint::Length(2),
+            Constraint::Min(1),
+        ])
+        .areas(area);
+        if !state.artwork.render(frame, cover, track) {
+            frame.render_widget(
+                Line::styled("♪", theme.emphasis()).centered(),
+                Rect::new(cover.x, cover.y + cover.height / 2, cover.width, 1),
+            );
+        }
+        let inset = info.height.saturating_sub(4) / 2;
+        Rect::new(info.x, info.y + inset, info.width, info.height - inset)
+    } else {
+        area
+    };
+    let title = Line::styled(clean_text(&track.title), theme.emphasis());
+    let title_rows = if title.width() > usize::from(info.width) && info.height >= 3 {
+        2
+    } else {
+        1
+    };
+    let [name, credits] =
+        Layout::vertical([Constraint::Length(title_rows), Constraint::Min(0)]).areas(info);
+    frame.render_widget(Paragraph::new(title).wrap(Wrap { trim: true }), name);
+    let mut lines = vec![Line::styled(clean_text(&track.artist), theme.muted)];
+    if !track.album.is_empty() && track.album != track.title {
+        lines.push(Line::styled(clean_text(&track.album), theme.muted));
+    }
+    if !state.player.equalizer.gains.is_flat() {
+        lines.push(Line::styled(
+            format!("EQ · {}", preset_name(state.player.equalizer)),
+            theme.muted,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), credits);
+}
+
+fn player_queue(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &Dashboard,
+    next: &[LibraryTrack],
+    theme: Theme,
+) {
+    if area.is_empty() {
         return;
-    };
-    let position = state.player.position();
-    let status = state.player.status();
-    let lyrics_rows = if area.height >= 12 {
-        6
-    } else {
-        u16::from(area.height >= 5)
-    };
-    let picture_rows = if show_cover {
-        area.height.saturating_sub(9 + lyrics_rows).min(16)
-    } else {
-        0
-    };
-    let [
-        picture,
-        title,
-        progress,
-        details,
-        controls,
-        lyrics,
-        upcoming,
-    ] = Layout::vertical([
-        Constraint::Length(picture_rows),
-        Constraint::Length(if area.height >= 7 { 2 } else { 1 }),
-        Constraint::Length(1),
-        Constraint::Length(if area.height >= 7 { 2 } else { 1 }),
-        Constraint::Length(u16::from(area.height >= 5)),
-        Constraint::Length(lyrics_rows),
+    }
+    let show_heading = !state.player_queue_expanded || area.height > 1;
+    let [heading, tracks] = Layout::vertical([
+        Constraint::Length(u16::from(show_heading)),
         Constraint::Min(0),
     ])
     .areas(area);
-    if picture.height > 0 {
-        let width = picture.height.saturating_mul(2).min(picture.width);
-        let picture = Rect::new(
-            picture.x + (picture.width - width) / 2,
-            picture.y,
-            width,
-            picture.height,
-        );
-        if !state.artwork.render(frame, picture) {
-            frame.render_widget(
-                Paragraph::new("♪").centered().style(theme.emphasis()),
-                Rect::new(picture.x, picture.y + picture.height / 2, picture.width, 1),
-            );
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(clean_text(&track.title), theme.emphasis()),
-            Line::styled(
-                clean_text(
-                    &[track.artist.as_str(), track.album.as_str()]
-                        .into_iter()
-                        .filter(|value| !value.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                ),
-                Style::default().fg(theme.muted),
-            ),
-        ])
-        .centered(),
-        title,
-    );
-    if track.duration.is_finite() && track.duration > 0.0 {
-        frame.render_widget(
-            Gauge::default()
-                .ratio((position / track.duration).clamp(0.0, 1.0))
-                .gauge_style(Style::default().fg(theme.accent).bg(theme.border))
-                .label("")
-                .use_unicode(true),
-            progress,
-        );
-    }
-    let snapshot = state.player.snapshot();
-    let status_line = if status == PlaybackStatus::Failed {
-        snapshot
-            .error
-            .as_deref()
-            .map(redact)
-            .unwrap_or_else(|| "Playback failed.".into())
+    let action = if state.player_queue_expanded {
+        "u Hide"
     } else {
+        "u Queue"
+    };
+    let [summary, action_area] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(action.len() as u16 + 1),
+    ])
+    .areas(heading);
+    let focused = state.player_focus == PlayerFocus::Queue;
+    let label = if state.player_queue_expanded {
+        format!("Up next · {}", next.len())
+    } else if let Some(track) = next.first() {
         format!(
-            "{}  {} / {}  ·  Vol {}%",
-            playback_label(status),
-            time(Some(position)),
-            time(Some(track.duration)),
-            state.player.volume
+            "Up next · {} — {}",
+            clean_text(&track.title),
+            clean_text(&track.artist)
         )
+    } else {
+        "Up next".into()
     };
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(status_line),
-            Line::styled(
-                format!("EQ · {}", preset_name(state.player.equalizer)),
-                Style::default().fg(theme.muted),
-            ),
-        ])
-        .centered(),
-        details,
+        Line::styled(
+            label,
+            if focused {
+                theme.emphasis()
+            } else {
+                Style::default().fg(theme.muted)
+            },
+        ),
+        summary,
     );
-    if controls.height > 0 {
-        let toggle = if matches!(status, PlaybackStatus::Playing | PlaybackStatus::Loading) {
-            "Pause"
-        } else {
-            "Play"
-        };
-        frame.render_widget(
-            Line::styled(
-                format!("[ Prev   Space {toggle}   ] Next"),
-                Style::default().fg(theme.accent),
-            )
-            .centered(),
-            controls,
-        );
-    }
-    render_lyrics(frame, lyrics, state, theme, position);
-    if upcoming.height > 1 && !state.player.upcoming().is_empty() {
-        let [heading, list] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(upcoming);
-        frame.render_widget(
-            Line::styled("Up next", Style::default().fg(theme.muted)),
-            heading,
-        );
+    frame.render_widget(
+        Line::styled(action, theme.accent).right_aligned(),
+        action_area,
+    );
+    if state.player_queue_expanded {
+        let selected = (focused && !next.is_empty())
+            .then_some(state.player_queue_row.min(next.len().saturating_sub(1)));
         browse_rows(
             frame,
-            list,
-            state
-                .player
-                .upcoming()
-                .iter()
-                .take(usize::from(list.height))
+            tracks,
+            next.iter()
                 .map(|track| format!("{} — {}", track.title, track.artist)),
-            None,
+            selected,
             theme,
-            "",
+            "Queue is empty",
+        );
+    }
+}
+
+fn player_transport(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &Dashboard,
+    snapshot: &PlaybackSnapshot,
+    theme: Theme,
+) {
+    let focused = state.player_focus == PlayerFocus::Transport;
+    let border = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(if focused { theme.accent } else { theme.border }));
+    let content = if area.height >= 3 {
+        let inner = border.inner(area);
+        frame.render_widget(border, area);
+        inner
+    } else {
+        area
+    };
+    let [progress, actions] = Layout::vertical([
+        Constraint::Length(u16::from(content.height >= 2)),
+        Constraint::Min(1),
+    ])
+    .areas(content);
+    let status = state.player.status_at(snapshot);
+    let track = state.player.track_at(snapshot);
+    let toggle = if matches!(status, PlaybackStatus::Playing | PlaybackStatus::Loading) {
+        "Pause"
+    } else {
+        "Play"
+    };
+    let volume = state.player.volume;
+    let controls = if actions.width >= 70 {
+        format!("[ Prev    Space {toggle}    ] Next    ←/→ Seek    -/+ Vol {volume}%")
+    } else if actions.width >= 47 {
+        format!("[ Prev   Space {toggle}   ] Next   -/+ Vol {volume}%")
+    } else if actions.width >= 29 {
+        format!("Space {toggle} · [ ] · Vol {volume}%")
+    } else {
+        format!("Space {toggle} · Vol {volume}%")
+    };
+    frame.render_widget(
+        Line::styled(
+            controls,
+            if focused {
+                theme.emphasis()
+            } else {
+                Style::default().fg(theme.accent)
+            },
+        )
+        .centered(),
+        actions,
+    );
+    if status == PlaybackStatus::Failed {
+        frame.render_widget(
+            Line::styled(
+                snapshot
+                    .error
+                    .as_deref()
+                    .map(redact)
+                    .unwrap_or_else(|| "Playback failed".into()),
+                theme.muted,
+            ),
+            progress,
+        );
+        return;
+    }
+    let Some(track) = track else {
+        frame.render_widget(
+            Line::styled("No track selected", theme.muted).centered(),
+            progress,
+        );
+        return;
+    };
+    let position = state.player.position_at(snapshot);
+    let duration = Some(track.duration).filter(|duration| duration.is_finite() && *duration > 0.0);
+    let elapsed = format!("{} {}", playback_label(status), time(Some(position)));
+    let length = time(duration);
+    let [elapsed_area, seek, length_area] = Layout::horizontal([
+        Constraint::Length(elapsed.len() as u16),
+        Constraint::Min(1),
+        Constraint::Length(length.len() as u16 + 1),
+    ])
+    .areas(progress);
+    frame.render_widget(Line::styled(elapsed, theme.muted), elapsed_area);
+    frame.render_widget(
+        Line::styled(length, theme.muted).right_aligned(),
+        length_area,
+    );
+    if let Some(duration) = duration {
+        frame.render_widget(
+            LineGauge::default()
+                .ratio(if position.is_finite() {
+                    (position / duration).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                })
+                .label("")
+                .filled_style(Style::default().fg(theme.accent))
+                .unfilled_style(Style::default().fg(theme.border)),
+            seek,
         );
     }
 }
@@ -1084,55 +1251,66 @@ fn render_lyrics(
     state: &Dashboard,
     theme: Theme,
     position: f64,
+    current_track: bool,
 ) {
     if area.is_empty() {
         return;
     }
+    let [heading, lyrics] = Layout::vertical([
+        Constraint::Length(u16::from(area.height >= 3)),
+        Constraint::Min(1),
+    ])
+    .areas(area);
     let muted = Style::default().fg(theme.muted);
-    let mut rows = Vec::new();
-    let display = if area.height >= 6 {
-        rows.push(Line::styled("Lyrics", muted));
-        5
-    } else {
-        1
-    };
-    match &state.lyrics {
-        Some(PlaybackLyrics::Synced(lines)) => {
+    frame.render_widget(Line::styled("Lyrics", muted).centered(), heading);
+    let visible = usize::from(lyrics.height).min(11);
+    let rows = match &state.lyrics {
+        Some(PlaybackLyrics::Synced(lines)) if current_track => {
             let current = current_line(lines, position);
-            let center = current.unwrap_or(0);
-            let radius = display / 2;
-            for delta in -radius..=radius {
-                let index = center.checked_add_signed(delta);
-                let text = index
-                    .and_then(|index| lines.get(index))
-                    .map(|line| line.text.clone())
-                    .unwrap_or_default();
-                rows.push(Line::styled(
-                    text,
-                    if current.is_some() && current == index {
-                        theme.emphasis()
-                    } else {
-                        muted.add_modifier(Modifier::DIM)
-                    },
-                ));
-            }
+            let start = current
+                .unwrap_or(0)
+                .saturating_sub(visible / 2)
+                .min(lines.len().saturating_sub(visible));
+            lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+                .map(|(index, line)| {
+                    Line::styled(
+                        clean_text(&line.text),
+                        if Some(index) == current {
+                            theme.emphasis()
+                        } else {
+                            muted
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
         }
-        Some(PlaybackLyrics::Plain(text)) => rows.extend(
-            text.lines()
-                .skip(state.lyrics_scroll)
-                .take(display as usize)
-                .map(|line| Line::styled(clean_text(line), muted)),
-        ),
-        None => rows.push(Line::styled(
-            if state.lyrics_task.is_some() {
+        Some(PlaybackLyrics::Plain(text)) if current_track => text
+            .lines()
+            .skip(state.lyrics_scroll)
+            .take(usize::from(lyrics.height))
+            .map(|line| Line::styled(clean_text(line), muted))
+            .collect(),
+        _ => vec![Line::styled(
+            if !current_track || state.lyrics_task.is_some() {
                 "Looking up lyrics…"
             } else {
                 "No lyrics found"
             },
             muted,
-        )),
-    }
-    frame.render_widget(Paragraph::new(rows).centered(), area);
+        )],
+    };
+    let offset = lyrics.height.saturating_sub(rows.len() as u16).min(4) / 2;
+    let body = Rect::new(
+        lyrics.x,
+        lyrics.y + offset,
+        lyrics.width,
+        lyrics.height - offset,
+    );
+    frame.render_widget(Paragraph::new(rows).centered(), body);
 }
 
 fn playback_label(status: PlaybackStatus) -> &'static str {

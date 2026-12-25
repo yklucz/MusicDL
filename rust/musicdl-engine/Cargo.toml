@@ -15,7 +15,6 @@ futures-util = "0.3"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "sync", "time"] }
 tokio-util = "0.7"
@@ -24,7 +23,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-rusqlite = "0.43"
+rusqlite = "0.44"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -1,12 +1,11 @@
 use crate::collections::collection_directory;
 use musicdl_core::{
     error::{Error, Result},
-    safety::{ensure_safe_parent, exists, hash_file, redact},
+    safety::{ensure_safe_parent, exists, hash_bytes, hash_file, redact},
     store::{Store, StoreTransaction},
     types::{CollectionDestination, DownloadSelection, DownloadSource, Job, Track},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
@@ -411,7 +410,7 @@ fn report_matches(directory: &Path, file: &ReportFile) -> Result<bool> {
             File::open(path)?
                 .take(MAX_BYTES + 1)
                 .read_to_end(&mut bytes)?;
-            Ok(format!("{:x}", Sha256::digest(bytes)) == file.hash)
+            Ok(hash_bytes(&bytes) == file.hash)
         }
         Ok(_) => Ok(false),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -430,7 +429,7 @@ fn prepare_report(
     let directory = collection_directory(destination)?;
     ensure_safe_parent(&destination.root, directory.join(SKIPPED_FILE))?;
     let mut saved: ReportPublication = tx.skip_report_publication(destination)?.unwrap_or_default();
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = hash_bytes(&bytes);
     let mut existing = None;
     // After an interrupted acknowledgement, the pending file can already be on disk.
     for candidate in [&saved.pending, &saved.written].into_iter().flatten() {

@@ -12,6 +12,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackTransition {
+    #[default]
+    Off,
+    Gapless,
+    Crossfade,
+    Smart,
+}
+
+impl TrackTransition {
+    pub fn uses_crossfade(self) -> bool {
+        matches!(self, Self::Crossfade | Self::Smart)
+    }
+
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+const fn default_crossfade_seconds() -> u8 {
+    5
+}
+
+fn is_default_crossfade(value: &u8) -> bool {
+    *value == default_crossfade_seconds()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
@@ -20,6 +48,13 @@ pub struct Settings {
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuning: Option<AudioTuning>,
+    #[serde(default, skip_serializing_if = "TrackTransition::is_off")]
+    pub track_transition: TrackTransition,
+    #[serde(
+        default = "default_crossfade_seconds",
+        skip_serializing_if = "is_default_crossfade"
+    )]
+    pub crossfade_seconds: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discord_application_id: Option<String>,
     #[serde(
@@ -93,6 +128,8 @@ pub fn defaults(home: impl AsRef<Path>) -> Settings {
         ],
         format: "mp3".into(),
         tuning: None,
+        track_transition: TrackTransition::Off,
+        crossfade_seconds: default_crossfade_seconds(),
         discord_application_id: None,
         discord_presence: true,
         filename_template: "{title} - {artist}".into(),
@@ -229,6 +266,11 @@ pub fn validate_settings(mut value: Value) -> Result<Settings> {
     }
     let mut settings: Settings =
         serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+    if !(1..=12).contains(&settings.crossfade_seconds) {
+        return Err(invalid(
+            "crossfadeSeconds: expected an integer from 1 to 12".into(),
+        ));
+    }
     for (name, text) in [
         ("downloadsDir", settings.downloads_dir.as_str()),
         ("filenameTemplate", &settings.filename_template),
@@ -380,6 +422,31 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_settings_default_off_and_validate_crossfade_duration() -> Result<()> {
+        let original = serde_json::to_value(Settings::default())?;
+        let old = validate_settings(original.clone())?;
+        assert_eq!(old.track_transition, TrackTransition::Off);
+        assert_eq!(old.crossfade_seconds, 5);
+        assert!(original.get("trackTransition").is_none());
+        assert!(original.get("crossfadeSeconds").is_none());
+
+        for mode in [TrackTransition::Crossfade, TrackTransition::Smart] {
+            for (seconds, valid) in [(0, false), (1, true), (12, true), (13, false)] {
+                let mut config = original.clone();
+                config["trackTransition"] = serde_json::to_value(mode)?;
+                config["crossfadeSeconds"] = serde_json::json!(seconds);
+                let loaded = validate_settings(config);
+                assert_eq!(loaded.is_ok(), valid);
+                if let Ok(loaded) = loaded {
+                    assert_eq!(loaded.track_transition, mode);
+                    assert_eq!(loaded.crossfade_seconds, seconds);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn old_audio_and_optional_discord_settings_round_trip() -> Result<()> {

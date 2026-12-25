@@ -28,6 +28,7 @@ pub(crate) struct Output {
     pub format: Format,
     pub samples: Producer<f32>,
     pub errors: oneshot::Receiver<cpal::Error>,
+    pub markers: Option<Producer<Marker>>,
 }
 
 pub(crate) fn device_error(message: &str, error: cpal::Error) -> Error {
@@ -37,7 +38,7 @@ pub(crate) fn device_error(message: &str, error: cpal::Error) -> Error {
     )
 }
 
-pub(crate) fn open(session: Arc<Session>, volume: Arc<AtomicU8>) -> Result<Output> {
+pub(crate) fn open(session: Arc<Session>, volume: Arc<AtomicU8>, queued: bool) -> Result<Output> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| {
@@ -73,12 +74,14 @@ pub(crate) fn open(session: Arc<Session>, volume: Arc<AtomicU8>) -> Result<Outpu
         .min(262_144 / format.channels);
     let (samples, consumer) = RingBuffer::new(frames * format.channels);
     let (error_tx, errors) = oneshot::channel();
+    let (markers, marker_consumer) = queued.then(|| RingBuffer::new(64)).unzip();
     let render = Render {
         session,
         volume,
         format,
         consumer,
         last_sample_end: None,
+        timeline: marker_consumer.map(Timeline::new),
     };
 
     let stream = match default.sample_format() {
@@ -110,6 +113,7 @@ pub(crate) fn open(session: Arc<Session>, volume: Arc<AtomicU8>) -> Result<Outpu
         format,
         samples,
         errors,
+        markers,
     })
 }
 
@@ -135,12 +139,53 @@ fn build<T: SizedSample + FromSample<f32>>(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Marker {
+    pub at: u64,
+    pub index: usize,
+    pub frame: u64,
+}
+
+pub(super) struct Timeline {
+    markers: Consumer<Marker>,
+    rendered: u64,
+    current: Option<Marker>,
+}
+
+impl Timeline {
+    pub(super) fn new(markers: Consumer<Marker>) -> Self {
+        Self {
+            markers,
+            rendered: 0,
+            current: None,
+        }
+    }
+
+    pub(super) fn advance(&mut self, frames: u64, session: &Session) {
+        self.rendered += frames;
+        while self
+            .markers
+            .peek()
+            .is_ok_and(|marker| marker.at < self.rendered)
+        {
+            self.current = self.markers.pop().ok();
+        }
+        if let Some(marker) = &self.current {
+            session.publish_position(marker.index, marker.frame + self.rendered - marker.at);
+        }
+        session
+            .queue_frames_played
+            .store(self.rendered, Ordering::Release);
+    }
+}
+
 struct Render {
     session: Arc<Session>,
     volume: Arc<AtomicU8>,
     format: Format,
     consumer: Consumer<f32>,
     last_sample_end: Option<StreamInstant>,
+    timeline: Option<Timeline>,
 }
 
 impl Render {
@@ -168,7 +213,14 @@ impl Render {
                 }
                 consumed = count;
                 let frames = (consumed / channels) as u64;
-                session.frames_played.fetch_add(frames, Ordering::Release);
+                if let Some(timeline) = &mut self.timeline {
+                    timeline.advance(frames, session);
+                } else {
+                    if let Some(start) = &session.queue_start {
+                        start.queue.mark_rendered(start.index);
+                    }
+                    session.frames_played.fetch_add(frames, Ordering::Release);
+                }
                 let length =
                     Duration::from_secs_f64(frames as f64 / f64::from(self.format.sample_rate));
                 self.last_sample_end = timestamp.playback.checked_add(length);
@@ -201,6 +253,59 @@ mod tests {
     }
 
     #[test]
+    fn paused_output_keeps_the_incoming_track_clock_at_the_handoff() {
+        let mut session = Session::new(2.0, false);
+        session.initial_index = 4;
+        session.track_index.store(4, Ordering::Relaxed);
+        session.sample_rate.store(1000, Ordering::Relaxed);
+        session.ready.store(true, Ordering::Release);
+        let session = Arc::new(session);
+        let (mut input, consumer) = RingBuffer::new(8);
+        input.push_entire_slice(&[0.2; 8]).unwrap();
+        let (mut markers, incoming) = RingBuffer::new(4);
+        markers
+            .push(Marker {
+                at: 0,
+                index: 4,
+                frame: 0,
+            })
+            .ok()
+            .unwrap();
+        markers
+            .push(Marker {
+                at: 4,
+                index: 5,
+                frame: 2,
+            })
+            .ok()
+            .unwrap();
+        let mut render = Render {
+            session: session.clone(),
+            volume: Arc::new(AtomicU8::new(100)),
+            format: Format {
+                sample_rate: 1000,
+                channels: 1,
+            },
+            consumer,
+            last_sample_end: None,
+            timeline: Some(Timeline::new(incoming)),
+        };
+        let mut buffer = [0.0_f32; 4];
+        render.fill(&mut buffer, timestamp(0, 0));
+        assert_eq!(session.snapshot().track_index, Some(4));
+        assert_eq!(session.snapshot().position, 2.004);
+        session.paused.store(true, Ordering::Relaxed);
+        render.fill(&mut buffer, timestamp(4, 4));
+        assert_eq!(buffer, [0.0; 4]);
+        assert_eq!(session.snapshot().track_index, Some(4));
+        session.paused.store(false, Ordering::Relaxed);
+        render.fill(&mut buffer, timestamp(8, 8));
+        assert_eq!(buffer, [0.2; 4]);
+        assert_eq!(session.snapshot().track_index, Some(5));
+        assert_eq!(session.snapshot().position, 0.006);
+    }
+
+    #[test]
     fn output_counts_frames_and_waits_for_the_last_buffer() {
         let session = Arc::new(Session::new(4.25, false));
         let format = Format {
@@ -220,6 +325,7 @@ mod tests {
             format,
             consumer,
             last_sample_end: None,
+            timeline: None,
         };
         let mut output = [1.0_f32; 6];
         assert_eq!(session.snapshot().status, PlaybackStatus::Loading);

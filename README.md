@@ -33,7 +33,19 @@ Run `musicdl`. Paste a YouTube, YouTube Music, or Spotify link, or enter a song 
 | **F3** | Your local library and player |
 | **F4** | Settings tab and dependency checks |
 
+In **Player**, browse the library beside the cover and lyrics. The bottom bar shows playback time, volume, and transport controls. Press **u** to expand or collapse **Up next**, and use **↑ / ↓** to browse the expanded queue.
+
 In **Settings**, use the arrow keys to select a setting and **Enter** to edit it. Press **Enter** again to save or **Esc** to cancel.
+
+To change how local tracks play one after another, open **F4 → Track transitions**.
+
+- **Gapless** keeps one audio stream open between tracks and preserves silence in the recording.
+- **Crossfade** overlaps the end of one track with the start of the next. **Crossfade duration** sets the overlap from 1 to 12 seconds and defaults to 5 seconds.
+- **Smart** analyzes local audio and can shorten the fade to align steady beats at similar tempos. It uses a regular crossfade when the beat match is uncertain and joins tracks without overlap when too little audio is ready. It works offline.
+- **Off** keeps ordinary playback.
+
+Changes apply the next time you start playback or use a transport control that restarts the track.
+You can also choose Smart with `musicdl config set trackTransition smart`.
 
 Downloads go to `~/Music/MusicDL/Downloads` by default. Collections use folders named for the playlist or album. Spotify playlist folders start under `~/Music/MusicDL` with the default settings. Change the location or turn off playlist folders in **Settings**.
 
@@ -47,7 +59,7 @@ Press **o** for the original preview, **p** for the tuned preview, **a** to appl
 
 ### Discord presence
 
-Discord presence is optional. It shares the current Player track, artist, album, playback time, and public artwork when available through your signed-in Discord Desktop client.
+Discord presence is optional. While you play music, the member-list status under your username uses the track artist, such as **AURORA**. The **Listening to MusicDL** profile card shows the track title, the artist, the playback timer, and cover art when available. If the track has no artist, the card omits the artist line and the member-list status uses MusicDL.
 
 1. Create an application named **MusicDL** in the [Discord Developer Portal](https://discord.com/developers/applications).
 2. Open **General Information** and copy the public **Application ID**.

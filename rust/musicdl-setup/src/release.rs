@@ -5,6 +5,7 @@ use crate::{
 };
 use musicdl_core::{
     error::{Error, Result},
+    http::client_builder,
     safety::home_dir,
 };
 use reqwest::{StatusCode, Url, header::LOCATION, redirect::Policy};
@@ -122,7 +123,7 @@ fn version_from_redirect(status: StatusCode, location: Option<&str>) -> Result<V
 }
 
 async fn latest(current: &Version, timeout: Duration) -> Result<Option<Version>> {
-    let client = reqwest::Client::builder()
+    let client = client_builder()
         .https_only(true)
         .redirect(Policy::none())
         .timeout(timeout)

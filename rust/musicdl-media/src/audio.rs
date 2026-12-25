@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use indexmap::IndexMap;
 use musicdl_core::{
     error::{Error, Result},
+    http::client_builder,
     safety::{safe_segment, validate_url},
     types::{Tools, Track},
 };
@@ -33,11 +34,51 @@ pub struct AudioInfo {
 }
 
 const TUNED_COMMENT_LINE: &str = "MusicDL tuned copy [musicdl:tuned]";
-// Pad and trim the lookahead explicitly so FFmpeg 4.4 can run the same filter.
-// Its alimiter has no latency option to flush the buffer at EOF.
+// Detect discontinuities before converting the input clock to sample ticks.
+// Registers 0 through 3 hold the input origin, expected start, furthest end and
+// total uncovered gap. The last three are in samples, independent of input PTS.
+// On a coarse clock, intersect the possible rounding offsets (4 and 5) from
+// consecutive frames. A timestamp outside that range indicates a jump. Use
+// the midpoint of the remaining offsets to predict the expected tick.
+// After a jump, anchor the next span to its first timestamp.
+// FFmpeg rounds ties away from zero, so the interval around a positive tick
+// includes its lower edge and excludes its upper edge. Negative ticks reverse
+// this, and zero excludes both edges. Inset the open edges farther than the
+// rounding allowance on closed edges so touching ranges stay distinguishable.
+// Registers 6 and 7 hold samples per tick and the observed rounding offset.
+// Registers 8 and 9 hold the bounds implied by the current timestamp.
+// Carry only the accumulated gap through asettb, at one second per gap sample
+// so the coarse input clock can represent it. Restore it on the sample clock
+// and let the resampler insert the silence. N keeps overlaps in decode order.
+const EQ_TIMELINE: &str = concat!(
+    "asetpts='st(6,TB*SR);",
+    "if(eq(N,0),st(0,NAN);st(1,0);st(2,0);st(3,0);st(4,-0.500000001);st(5,0.500000001));",
+    "if(not(isnan(PTS)),",
+    "if(isnan(ld(0)),st(0,PTS-ld(1)/ld(6)));",
+    "if(lte(ld(6),1),st(1,round(PTS*ld(6))-round(ld(0)*ld(6))),",
+    "st(7,PTS-ld(0)-ld(1)/ld(6));",
+    "st(8,ld(7)-if(gt(PTS,0),0.500000001,0.499999997));",
+    "st(9,ld(7)+if(lt(PTS,0),0.500000001,0.499999997));",
+    "if(lte(ld(8),ld(5))*gte(ld(9),ld(4)),",
+    "st(4,max(ld(4),ld(8)));st(5,min(ld(5),ld(9))),",
+    "st(8,ld(8)-ld(7));st(9,ld(9)-ld(7));",
+    "st(7,ld(0)+ld(1)/ld(6)+(ld(4)+ld(5))/2);",
+    "st(1,ld(1)+round((PTS-round(ld(7)+sgn(ld(7))*0.000000001))*ld(6)));",
+    "st(0,PTS-ld(1)/ld(6));st(4,ld(8));st(5,ld(9)))));",
+    "st(3,ld(3)+max(0,ld(1)-ld(2)));",
+    "st(1,ld(1)+NB_SAMPLES);st(2,max(ld(2),ld(1)));round(ld(3)/TB)',",
+    "asettb=1/sr,asetpts='N+round(PTS/SR)',",
+    "aresample=async=1:min_comp=0:min_hard_comp=0"
+);
+// FFmpeg 4.4 has no latency option. With a 5 ms attack, the limiter emits each
+// sample floor(sample_rate / 200) - 1 frames later. Trim that delay in sample units.
+// The zero-weight input ends the mix at the original sample count. Keep the
+// padded input first so FFmpeg 4.4 drains the final partial frame before stopping.
 const EQ_LIMITER: &str = concat!(
-    "apad=pad_dur=0.005,alimiter=limit=0.95:level=0:attack=5,",
-    "atrim=start=0.005,asetpts=PTS-STARTPTS"
+    "asettb=1/sr,asetpts=PTS-STARTPTS,asplit[eq_clock][eq_audio];",
+    "[eq_audio]apad=pad_dur=0.005,alimiter=limit=0.95:level=0:attack=5,",
+    "asetpts=N-(floor(SR/200)-1),atrim=start_pts=0[eq_aligned];",
+    "[eq_aligned][eq_clock]amix=inputs=2:duration=shortest:weights='1 0':normalize=0"
 );
 
 impl AudioInfo {
@@ -69,7 +110,7 @@ impl Equalizer {
             return Ok(None);
         }
 
-        let mut filters = Vec::new();
+        let mut filters = vec![EQ_TIMELINE.to_owned()];
         let boost = gains.iter().copied().max().unwrap_or(0);
         if boost > 0 {
             if matches!(self.gains, musicdl_core::types::EqBands::Six(_)) {
@@ -955,7 +996,7 @@ impl AudioProcessor {
         } else {
             Some(crate::network::PublicProxy::start(&cancel).await?)
         };
-        let mut client = reqwest::Client::builder()
+        let mut client = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20));
         if let Some(proxy) = &proxy {
@@ -1084,7 +1125,7 @@ mod tests {
         .filter()
         .unwrap()
         .unwrap();
-        assert!(filter.starts_with("volume=-12dB:"));
+        assert!(filter.starts_with(&format!("{EQ_TIMELINE},volume=-12dB:")));
         for (frequency, gain) in [(80, 2), (250, -3), (1000, 6), (4000, -12), (10000, 12)] {
             assert!(filter.contains(&format!("equalizer=f={frequency}:t=q:w=1:g={gain}:")));
         }
@@ -1095,7 +1136,7 @@ mod tests {
         .filter()
         .unwrap()
         .unwrap();
-        assert!(cuts.starts_with("equalizer=f=1000:"));
+        assert!(cuts.starts_with(&format!("{EQ_TIMELINE},equalizer=f=1000:")));
         assert_eq!(cuts.matches("equalizer=").count(), 1);
         for gain in [-13, 13] {
             assert_eq!(
@@ -1159,9 +1200,146 @@ mod tests {
             let original = render_test_pcm(&source, None);
             let limited = render_test_pcm(&source, Some(EQ_LIMITER));
             assert_eq!(limited.len(), original.len());
-            assert!(limited.iter().all(|sample| sample.abs() <= 0.951));
-            // Leave room for the limiter's fractional/sample rounding at EOF.
-            assert!(limited[..limited.len() - 2].iter().all(|&s| s >= 0.949));
+            assert!(
+                limited
+                    .iter()
+                    .all(|&sample| (0.949..=0.951).contains(&sample))
+            );
+        }
+    }
+
+    #[test]
+    fn eq_limiter_keeps_every_sample_aligned_when_no_limiting_is_needed() {
+        // Use different signals on both channels so shifts or channel mixing are observable.
+        for sample_rate in [8_000, 44_100, 48_000, 96_000] {
+            for duration in [0.002, 0.025] {
+                let source = format!(
+                    "aevalsrc=0.2+0.1*sin(n/18)|0.4+0.1*cos(n/15):s={sample_rate}:d={duration}"
+                );
+                let original = render_test_pcm(&source, None);
+                let filter = format!("{EQ_TIMELINE},{EQ_LIMITER}");
+                assert_eq!(render_test_pcm(&source, Some(&filter)), original);
+            }
+        }
+    }
+
+    #[test]
+    fn eq_limiter_preserves_length_when_the_audio_starts_late() {
+        let source = "aevalsrc=1.2:s=48000:d=0.002";
+        let shifted = format!("asetpts=PTS+0.02/TB,{EQ_TIMELINE},{EQ_LIMITER}");
+        let limited = render_test_pcm(source, Some(&shifted));
+
+        assert_eq!(limited.len(), 96);
+        assert!(limited[0] >= 0.949, "unexpected silence before the signal");
+    }
+
+    #[test]
+    fn eq_limiter_preserves_an_internal_timestamp_gap_at_its_original_sample() {
+        let source = "aevalsrc=0.2+0.1*sin(n/18)|0.4+0.1*cos(n/15):s=48000:d=0.1";
+        let original = render_test_pcm(source, None);
+        let gap_start = 1024 * 2;
+        for frames in [1, 12_000] {
+            let filter =
+                format!("asetpts='PTS+if(gte(N,1024),{frames},0)',{EQ_TIMELINE},{EQ_LIMITER}");
+            let actual = render_test_pcm(source, Some(&filter));
+            let gap_end = gap_start + frames * 2;
+
+            assert_eq!(actual.len(), original.len() + frames * 2);
+            assert_eq!(&actual[..gap_start], &original[..gap_start]);
+            assert!(
+                actual[gap_start..gap_end]
+                    .iter()
+                    .all(|&sample| sample == 0.0)
+            );
+            assert_eq!(&actual[gap_end..], &original[gap_start..]);
+        }
+    }
+
+    #[test]
+    fn eq_limiter_keeps_overlapping_samples_and_the_full_gap_after_them() {
+        let source = "aevalsrc=0.2+0.1*sin(n/18)|0.4+0.1*cos(n/15):s=48000:d=0.1";
+        let original = render_test_pcm(source, None);
+        // Shift timestamps back 5 ms at the second frame, then make a forward gap.
+        let gap_start = 3072 * 2;
+        for gap in [0, 1, 12_000] {
+            let filter = format!(
+                "asetpts='PTS-240*gte(N,1024)+{gap}*gte(N,3072)',{EQ_TIMELINE},{EQ_LIMITER}"
+            );
+            let actual = render_test_pcm(source, Some(&filter));
+            let gap_end = gap_start + gap * 2;
+
+            assert_eq!(actual.len(), original.len() + gap * 2);
+            assert_eq!(&actual[..gap_start], &original[..gap_start]);
+            assert!(
+                actual[gap_start..gap_end]
+                    .iter()
+                    .all(|&sample| sample == 0.0)
+            );
+            assert_eq!(&actual[gap_end..], &original[gap_start..]);
+        }
+    }
+
+    #[test]
+    fn eq_limiter_ignores_timestamp_rounding_and_preserves_real_discontinuities() {
+        let source = "aevalsrc=0.2+0.1*sin(n/18)|0.4+0.1*cos(n/15):s=44100:d=0.25:n=733";
+        let original = render_test_pcm(source, None);
+        let gap_start = 733 * 4 * 2;
+        // Starting between ticks gives rounding a nonzero phase.
+        for offset in [0, 19] {
+            for (overlap, gap) in [(0, 0), (441, 0), (0, 4410), (441, 4410)] {
+                let filter = format!(
+                    "asetpts='PTS+{offset}-{overlap}*gte(N,733)+{gap}*gte(N,2932)',\
+                     asettb=1/1000,{EQ_TIMELINE},{EQ_LIMITER}"
+                );
+                let actual = render_test_pcm(source, Some(&filter));
+                // Rounded timestamps resolve the gap width to one input tick.
+                // Continuous and overlap-only cases must be sample exact.
+                let tolerance = if gap == 0 { 0 } else { 45 * 2 };
+                assert!(
+                    actual.len().abs_diff(original.len() + gap * 2) <= tolerance,
+                    "offset {offset}, overlap {overlap}, gap {gap}"
+                );
+                let gap_end = gap_start + (actual.len() - original.len());
+                assert!(actual[..gap_start] == original[..gap_start]);
+                assert!(
+                    actual[gap_start..gap_end]
+                        .iter()
+                        .all(|&sample| sample == 0.0)
+                );
+                assert!(actual[gap_end..] == original[gap_start..]);
+            }
+        }
+    }
+
+    #[test]
+    fn eq_limiter_preserves_a_one_tick_gap_on_a_millisecond_clock() {
+        let source = "aevalsrc=0.2+0.1*sin(n/18)|0.4+0.1*cos(n/15):s=48000:d=0.12:n=480";
+        let original = render_test_pcm(source, None);
+        let gap_start = 1440 * 2;
+        // At negative half ticks FFmpeg rounds toward the more negative tick.
+        // Crossing zero can therefore look like a one-tick jump in continuous audio.
+        for offset in [0, -24, 24, -504] {
+            for (overlap, gap) in [(0, 0), (48, 0), (0, 48), (48, 48)] {
+                let filter = format!(
+                    "asetpts='PTS+{offset}-{overlap}*gte(N,480)+{gap}*gte(N,1440)',\
+                     asettb=1/1000,{EQ_TIMELINE},{EQ_LIMITER}"
+                );
+                let actual = render_test_pcm(source, Some(&filter));
+                let gap_end = gap_start + gap * 2;
+
+                assert_eq!(
+                    actual.len(),
+                    original.len() + gap * 2,
+                    "{offset} {overlap} {gap}"
+                );
+                assert!(actual[..gap_start] == original[..gap_start]);
+                assert!(
+                    actual[gap_start..gap_end]
+                        .iter()
+                        .all(|&sample| sample == 0.0)
+                );
+                assert!(actual[gap_end..] == original[gap_start..]);
+            }
         }
     }
 

@@ -1,6 +1,9 @@
 //! Read catalog metadata already delivered by Spotify's public web page.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use musicdl_core::error::{Error, Result};
+use musicdl_core::{
+    error::{Error, Result},
+    http::client_builder,
+};
 use serde_json::Value;
 use std::{sync::LazyLock, time::Duration};
 
@@ -14,7 +17,7 @@ static EMBED_STATE: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 static CLIENT: LazyLock<std::result::Result<reqwest::Client, reqwest::Error>> =
     LazyLock::new(|| {
-        reqwest::Client::builder()
+        client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()

@@ -74,7 +74,14 @@ impl Artwork {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) -> bool {
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect, track: &LibraryTrack) -> bool {
+        if !self
+            .key
+            .as_ref()
+            .is_some_and(|key| key.id == track.id && key.mtime == track.mtime.to_bits())
+        {
+            return false;
+        }
         if self.picker.protocol_type() == ProtocolType::Halfblocks
             && Colored::ansi_color_disabled_memoized()
         {

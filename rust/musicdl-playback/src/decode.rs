@@ -35,7 +35,47 @@ pub(crate) async fn local_input(path: &Path) -> Result<OsString> {
     Ok(input)
 }
 
-fn decoder(ffmpeg: &str, input: OsString, request: &Request, format: Format) -> Command {
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum SeekMode {
+    #[default]
+    Input,
+    Output,
+}
+
+impl SeekMode {
+    fn from_version(banner: &str) -> Self {
+        let major = banner
+            .split_whitespace()
+            .nth(2)
+            .and_then(|version| version.trim_start_matches('n').split('.').next())
+            .and_then(|major| major.parse::<u32>().ok());
+        if banner.starts_with("ffmpeg version ") && major.is_some_and(|major| major >= 5) {
+            Self::Input
+        } else {
+            Self::Output
+        }
+    }
+
+    pub(crate) async fn detect(ffmpeg: &str) -> Self {
+        let mut command = Command::new(ffmpeg);
+        command
+            .args(["-version"])
+            .env_remove("FFREPORT")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        match tokio::time::timeout(Duration::from_secs(2), command.output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                Self::from_version(&String::from_utf8_lossy(&output.stdout))
+            }
+            _ => Self::Output,
+        }
+    }
+}
+
+pub(crate) fn decoder(ffmpeg: &str, input: OsString, request: &Request, format: Format) -> Command {
     let mut command = Command::new(ffmpeg);
     command
         .env_remove("MUSICDL_SPOTIFY_TOKEN")
@@ -48,15 +88,22 @@ fn decoder(ffmpeg: &str, input: OsString, request: &Request, format: Format) -> 
             "-nostdin",
             "-protocol_whitelist",
             "file",
-        ])
-        .args([
-            "-accurate_seek",
-            "-ss",
-            &format!("{:.6}", request.session.start),
-            "-i",
-        ])
-        .arg(input)
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"]);
+        ]);
+    // Older FFmpeg builds can crash seeking inside FLAC or Opus. Seek after
+    // opening the input on those builds so FFmpeg decodes up to the offset.
+    let seek = (request.session.start > 0.0).then(|| format!("{:.6}", request.session.start));
+    if let Some(offset) = &seek
+        && request.seek_mode == SeekMode::Input
+    {
+        command.args(["-accurate_seek", "-ss", offset]);
+    }
+    command.arg("-i").arg(input);
+    if let Some(offset) = &seek
+        && request.seek_mode == SeekMode::Output
+    {
+        command.args(["-ss", offset]);
+    }
+    command.args(["-map", "0:a:0", "-vn", "-sn", "-dn"]);
     if let Some(filter) = &request.filter {
         command.args(["-af", filter]);
     }
@@ -138,7 +185,7 @@ pub(crate) async fn play(
     }
 }
 
-async fn feed(
+pub(crate) async fn feed(
     child: &mut Child,
     producer: &mut Producer<f32>,
     format: Format,
@@ -258,6 +305,52 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn older_ffmpeg_seeks_after_opening_the_input() {
+        for (banner, expected) in [
+            ("ffmpeg version 4.4.2-0ubuntu0 Copyright", SeekMode::Output),
+            ("ffmpeg version n4.4.4 Copyright", SeekMode::Output),
+            ("ffmpeg version 5.1.6 Copyright", SeekMode::Input),
+            ("ffmpeg version n9.1 Copyright", SeekMode::Input),
+            ("ffmpeg version N-122165 Copyright", SeekMode::Output),
+            ("wrapper banner", SeekMode::Output),
+        ] {
+            assert_eq!(SeekMode::from_version(banner), expected, "{banner}");
+        }
+
+        for (start, mode, option_before_input) in [
+            (0.0, SeekMode::Output, None),
+            (0.75, SeekMode::Output, Some(false)),
+            (0.75, SeekMode::Input, Some(true)),
+        ] {
+            let request = Request {
+                path: "track.flac".into(),
+                filter: None,
+                duration: None,
+                session: Arc::new(Session::new(start, false)),
+                _temporary: None,
+                sequence: None,
+                seek_mode: mode,
+            };
+            let command = decoder(
+                "ffmpeg",
+                "file:track.flac".into(),
+                &request,
+                Format {
+                    channels: 2,
+                    sample_rate: 48_000,
+                },
+            );
+            let args: Vec<_> = command.as_std().get_args().collect();
+            let input = args.iter().position(|arg| *arg == "-i").unwrap();
+            let seek = args.iter().position(|arg| *arg == "-ss");
+            assert_eq!(seek.map(|seek| seek < input), option_before_input);
+            if let Some(seek) = seek {
+                assert_eq!(args[seek + 1], "0.750000");
+            }
+        }
+    }
+
     const SAMPLE_RATE: u32 = 8_000;
 
     fn write_wav(path: &Path) -> std::io::Result<()> {
@@ -297,6 +390,8 @@ mod tests {
             filter: Some("volume=0.5".into()),
             session: Arc::new(Session::new(1.25, false)),
             _temporary: None,
+            sequence: None,
+            seek_mode: SeekMode::default(),
         };
         let format = Format {
             channels: 1,
@@ -342,6 +437,8 @@ mod tests {
             filter: None,
             session: Arc::new(Session::new(0.0, true)),
             _temporary: None,
+            sequence: None,
+            seek_mode: SeekMode::default(),
         };
         let format = Format {
             channels: 2,
@@ -389,6 +486,8 @@ mod tests {
             filter: None,
             session: Arc::new(Session::new(0.0, false)),
             _temporary: None,
+            sequence: None,
+            seek_mode: SeekMode::default(),
         };
         let format = Format {
             channels: 1,

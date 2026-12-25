@@ -25,7 +25,7 @@ pub(crate) enum UiEvent {
         result: Result<()>,
         metadata: bool,
     },
-    Snapshot(Result<crate::dashboard::Snapshot>),
+    Snapshot(Result<crate::dashboard::DownloadSnapshot>),
     Library {
         query: crate::dashboard::LibraryQuery,
         result: Result<Option<crate::dashboard::LibrarySnapshot>>,

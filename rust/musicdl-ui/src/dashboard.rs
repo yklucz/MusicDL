@@ -5,7 +5,7 @@ use crate::{
     downloads::{DownloadFocus, Downloads, move_row},
     modal::{Modal, PromptKind, PromptReply, insert_paste},
     player::{Audition, Player, PlayerFocus},
-    settings::{FIELDS, SettingsPage},
+    settings::{SettingsPage, fields},
     terminal::TerminalGuard,
     tune::{
         EXCERPT_SECONDS, LAYOUT_ROW, PRESET_ROW, PreparedPreview, TRACK_ROW, Tune, preset_name,
@@ -42,6 +42,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tui_input::{Input, backend::crossterm::EventHandler};
 
+#[cfg(test)]
+mod player_tests;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
@@ -68,6 +71,12 @@ pub(crate) struct Snapshot {
     pub history: Vec<HistoryEntry>,
 }
 
+#[derive(Default)]
+pub(crate) struct DownloadSnapshot {
+    jobs: Vec<Job>,
+    history: Vec<HistoryEntry>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LibraryQuery {
     filter: String,
@@ -92,13 +101,15 @@ pub struct Dashboard {
     pub(crate) lyrics: Option<PlaybackLyrics>,
     pub(crate) lyrics_task: Option<CancellationToken>,
     pub(crate) lyrics_scroll: usize,
-    lyrics_track: Option<String>,
+    pub(crate) lyrics_track: Option<String>,
     pub(crate) filter: Input,
     pub(crate) filtering: bool,
     pub(crate) track_row: usize,
     pub(crate) playlist_row: usize,
     pub(crate) playlist: Option<String>,
     pub(crate) player_focus: PlayerFocus,
+    pub(crate) player_queue_expanded: bool,
+    pub(crate) player_queue_row: usize,
     pub(crate) modal: Option<PromptRequest>,
     pub(crate) metadata: Option<MetadataProgress>,
     pub(crate) message: String,
@@ -122,7 +133,8 @@ impl Dashboard {
         let (sender, events) = mpsc::unbounded_channel();
         let broker = PromptBroker::new(sender, app.operations.clone());
         let settings = app.settings()?;
-        let player = Player::new(settings.tools.ffmpeg.clone());
+        let mut player = Player::new(settings.tools.ffmpeg.clone());
+        player.set_transition(&settings);
         let tune = Tune::new(&settings);
         Ok(Self {
             app,
@@ -142,6 +154,8 @@ impl Dashboard {
             playlist_row: 0,
             playlist: None,
             player_focus: PlayerFocus::Tracks,
+            player_queue_expanded: false,
+            player_queue_row: 0,
             modal: None,
             metadata: None,
             message: String::new(),
@@ -205,9 +219,8 @@ impl Dashboard {
         self.snapshot_pending = true;
         let app = self.app.clone();
         self.tasks.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || -> Result<Snapshot> {
-                Ok(Snapshot {
-                    settings: app.settings()?,
+            let result = tokio::task::spawn_blocking(move || -> Result<DownloadSnapshot> {
+                Ok(DownloadSnapshot {
                     jobs: app.store.dashboard_jobs()?,
                     history: app.store.history(100)?,
                 })
@@ -350,6 +363,7 @@ impl Dashboard {
                     Ok(settings) => {
                         self.settings.editor = None;
                         self.tune.sync_download_settings(&settings);
+                        self.player.set_transition(&settings);
                         self.snapshot.settings = settings;
                         self.message = "Settings saved.".into();
                         self.refresh_downloads();
@@ -386,7 +400,14 @@ impl Dashboard {
                             &self.snapshot.history,
                             &snapshot.history,
                         );
-                        self.snapshot = snapshot;
+                        self.snapshot.jobs = snapshot.jobs;
+                        self.snapshot.history = snapshot.history;
+                        // Read the in-memory settings now so an older refresh
+                        // cannot turn Discord presence back on after a save.
+                        match self.app.settings() {
+                            Ok(settings) => self.snapshot.settings = settings,
+                            Err(error) => self.message = error.message,
+                        }
                     }
                     Err(error) => self.message = error.message,
                 }
@@ -565,8 +586,13 @@ impl Dashboard {
             match self.tab {
                 Tab::Downloads => self.downloads.move_focus(backward),
                 Tab::Tune => self.tune.move_focus(backward),
-                Tab::Player => self.player_focus = self.player_focus.step(backward),
-                Tab::Settings => self.settings.move_selection(backward),
+                Tab::Player => {
+                    self.player_focus =
+                        self.player_focus.step(backward, self.player_queue_expanded);
+                }
+                Tab::Settings => self
+                    .settings
+                    .move_selection(backward, &self.snapshot.settings),
             }
             return false;
         }
@@ -582,7 +608,12 @@ impl Dashboard {
                 match self.tab {
                     Tab::Downloads => self.downloads.focus = DownloadFocus::Input,
                     Tab::Tune => self.stop_audition(),
-                    Tab::Player => self.player_focus = PlayerFocus::Tracks,
+                    Tab::Player => {
+                        if self.player_focus == PlayerFocus::Queue {
+                            self.player_queue_expanded = false;
+                        }
+                        self.player_focus = PlayerFocus::Tracks;
+                    }
                     Tab::Settings => {}
                 }
             }
@@ -649,12 +680,14 @@ impl Dashboard {
 
     fn handle_settings(&mut self, key: KeyCode) {
         match key {
-            KeyCode::Up | KeyCode::Down => self.settings.move_selection(key == KeyCode::Up),
+            KeyCode::Up | KeyCode::Down => self
+                .settings
+                .move_selection(key == KeyCode::Up, &self.snapshot.settings),
             KeyCode::Enter
                 if !self.busy && !self.settings.checking && self.settings.checks.is_none() =>
             {
                 self.message.clear();
-                if let Some(field) = FIELDS.get(self.settings.row) {
+                if let Some(field) = fields(&self.snapshot.settings).get(self.settings.row) {
                     match self.app.settings() {
                         Ok(config) => self.settings.editor = Some(field.editor(&config)),
                         Err(error) => self.message = redact(&error.message),
@@ -693,7 +726,11 @@ impl Dashboard {
             self.message.clear();
             return;
         };
-        match FIELDS[self.settings.row].patch(reply) {
+        let Some(field) = fields(&self.snapshot.settings).get(self.settings.row) else {
+            self.settings.editor = None;
+            return;
+        };
+        match field.patch(reply) {
             Ok(patch) => {
                 self.busy = true;
                 self.message.clear();
@@ -779,6 +816,11 @@ impl Dashboard {
                         move_row(&mut self.playlist_row, previous, len);
                     }
                     PlayerFocus::Transport => {}
+                    PlayerFocus::Queue => {
+                        let len = self.player.upcoming_at(&self.player.snapshot()).len();
+                        self.player_queue_row = self.player_queue_row.min(len.saturating_sub(1));
+                        move_row(&mut self.player_queue_row, previous, len);
+                    }
                 }
                 return;
             }
@@ -796,6 +838,7 @@ impl Dashboard {
                     return;
                 }
                 PlayerFocus::Transport => self.player.toggle(),
+                PlayerFocus::Queue => return,
             },
             KeyCode::Char(' ') if self.player.track().is_some() => self.player.toggle(),
             KeyCode::Char(' ') => self.play_selected_track(),
@@ -803,6 +846,16 @@ impl Dashboard {
             KeyCode::Right => self.player.seek(5.0),
             KeyCode::Char('[') => self.player.skip(true),
             KeyCode::Char(']') => self.player.skip(false),
+            KeyCode::Char('u') => {
+                self.player_queue_expanded = !self.player_queue_expanded;
+                self.player_queue_row = 0;
+                self.player_focus = if self.player_queue_expanded {
+                    PlayerFocus::Queue
+                } else {
+                    PlayerFocus::Tracks
+                };
+                return;
+            }
             KeyCode::PageUp | KeyCode::PageDown => {
                 if let Some(PlaybackLyrics::Plain(text)) = &self.lyrics {
                     self.lyrics_scroll = if key == KeyCode::PageUp {
@@ -867,6 +920,7 @@ impl Dashboard {
         if let Some(snapshot) = self.library.as_ref().filter(|_| self.library_ready()) {
             self.player
                 .play_tracks(snapshot.tracks.clone(), self.track_row)?;
+            self.player_queue_row = 0;
         }
         Ok(())
     }
@@ -972,14 +1026,15 @@ impl Dashboard {
         } else {
             EXCERPT_SECONDS
         };
+        let snapshot = self.player.snapshot();
         let start = if self
             .player
-            .track()
+            .track_at(&snapshot)
             .is_some_and(|playing| playing.id == track.id)
             && track.duration.is_finite()
         {
             self.player
-                .position()
+                .position_at(&snapshot)
                 .clamp(0.0, (track.duration - limit).max(0.0))
         } else {
             0.0
@@ -1363,7 +1418,8 @@ pub async fn launch_dashboard(
 ) -> Result<()> {
     let (_guard, mut terminal) = TerminalGuard::enter()?;
     let mut dashboard = Dashboard::new(app.clone(), initial_tab)?;
-    let presence = Presence::start(app.store.clone());
+    let mut presence = Presence::start(app.store.clone());
+    let mut handoffs = dashboard.player.subscribe_handoffs();
     dashboard.artwork.detect_ghostty();
     dashboard.refresh();
     let cancel = app.operations.clone();
@@ -1402,6 +1458,13 @@ pub async fn launch_dashboard(
                 event=dashboard.events.recv()=>if let Some(event)=event {dashboard.apply(event);},
                 task=dashboard.tasks.join_next(),if !dashboard.tasks.is_empty()=>if let Some(task)=task {dashboard.accept_task(task);},
                 changed=changes.changed()=>if changed.is_ok(){dashboard.refresh_downloads();},
+                handoff=handoffs.recv()=>if let Some(handoff)=handoff {
+                    presence.handoff(&dashboard.snapshot.settings, &dashboard.player, handoff);
+                    while let Ok(handoff) = handoffs.try_recv() {
+                        presence.handoff(&dashboard.snapshot.settings, &dashboard.player, handoff);
+                    }
+                    dashboard.update_player_media();
+                },
                 _=tick.tick()=>{
                     let advanced = dashboard.player.advance_finished();
                     dashboard.record_result(advanced);
@@ -1409,7 +1472,7 @@ pub async fn launch_dashboard(
                     dashboard.refresh();
                 },
                 _=rate_tick.tick()=>dashboard.downloads.record_speed(&dashboard.snapshot.jobs, now_ms()),
-                _=playback_tick.tick(), if dashboard.tab == Tab::Player && dashboard.player.track().is_some()=>{},
+                _=playback_tick.tick(), if dashboard.tab == Tab::Player && dashboard.player.track().is_some()=>{dashboard.update_player_media();},
             }
         }
         Ok(())

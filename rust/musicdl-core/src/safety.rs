@@ -428,11 +428,19 @@ pub fn hash_file(file: impl AsRef<Path>) -> Result<String> {
         }
         hash.update(&buffer[..count]);
     }
-    let mut out = String::with_capacity(64);
+    Ok(hex_digest(&hash.finalize()))
+}
+
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in hash.finalize() {
+    for &byte in digest {
         out.push(HEX[usize::from(byte >> 4)] as char);
         out.push(HEX[usize::from(byte & 15)] as char);
     }
-    Ok(out)
+    out
 }

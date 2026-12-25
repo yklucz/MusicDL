@@ -8,9 +8,10 @@ description = "MusicDL shared models, safety, settings, and compatible SQLite st
 
 [dependencies]
 async-trait = "0.1"
-dirs = "6"
+dirs = "7"
 regex = "1.13.2"
-rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11"
@@ -20,12 +21,16 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+webpki-root-certs = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webpki-root-certs = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
