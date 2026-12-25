@@ -774,9 +774,15 @@ async fn dispatch(
                         .insert(tool.into(), parsed);
                     patch.insert("tools".into(), tools);
                 } else {
-                    if !matches!(key.as_str(), "discordApplicationId" | "discordPresence")
-                        && (key == "__proto__"
-                            || serde_json::to_value(app.settings()?)?.get(&key).is_none())
+                    if !matches!(
+                        key.as_str(),
+                        "tuning"
+                            | "discordApplicationId"
+                            | "discordPresence"
+                            | "trackTransition"
+                            | "crossfadeSeconds"
+                    ) && (key == "__proto__"
+                        || serde_json::to_value(app.settings()?)?.get(&key).is_none())
                     {
                         return Err(Error::new("CONFIG", "Unknown setting."));
                     }
@@ -1249,6 +1255,50 @@ mod runtime_tests {
             .unwrap();
         assert_eq!(dispatch(&app, prompts, &clear).await?, 0);
         assert!(app.settings()?.discord_application_id.is_none());
+        app.close().await
+    }
+
+    #[tokio::test]
+    async fn config_sets_transitions_from_a_fresh_profile() -> Result<()> {
+        use musicdl_core::settings::{TrackTransition, load_settings};
+        let directory = tempfile::tempdir()?;
+        let app = fixture_app(directory.path())?;
+        let prompts = Arc::new(CliPrompts::new());
+        for (key, value) in [("trackTransition", "smart"), ("crossfadeSeconds", "8")] {
+            let args = cli()
+                .try_get_matches_from(["musicdl", "config", "set", key, value])
+                .unwrap();
+            assert_eq!(dispatch(&app, prompts.clone(), &args).await?, 0);
+        }
+        let saved = load_settings(&app.paths)?;
+        assert_eq!(saved.track_transition, TrackTransition::Smart);
+        assert_eq!(saved.crossfade_seconds, 8);
+        app.close().await
+    }
+
+    #[tokio::test]
+    async fn config_sets_and_clears_tuning_from_a_fresh_profile() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app = fixture_app(directory.path())?;
+        let prompts = Arc::new(CliPrompts::new());
+        let set = |value| {
+            cli()
+                .try_get_matches_from(["musicdl", "config", "set", "tuning", value])
+                .unwrap()
+        };
+        let curve = r#"{"bitrateKbps":192,"gains":[1,2,0,-1,0,3]}"#;
+        assert_eq!(dispatch(&app, prompts.clone(), &set(curve)).await?, 0);
+        let saved = musicdl_core::settings::load_settings(&app.paths)?;
+        let tuning = saved.tuning.expect("EQ should be saved");
+        assert_eq!(tuning.bitrate_kbps, Some(192));
+        assert_eq!(tuning.gains.gains(), &[1, 2, 0, -1, 0, 3]);
+
+        assert_eq!(dispatch(&app, prompts, &set("null")).await?, 0);
+        assert!(
+            musicdl_core::settings::load_settings(&app.paths)?
+                .tuning
+                .is_none()
+        );
         app.close().await
     }
 

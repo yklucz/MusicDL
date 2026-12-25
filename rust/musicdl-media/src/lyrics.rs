@@ -1,4 +1,5 @@
 use musicdl_core::{
+    http::client_builder,
     safety::clean_text,
     types::{LibraryTrack, Track},
 };
@@ -15,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_LYRICS: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 512 * 1024;
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .user_agent(concat!(

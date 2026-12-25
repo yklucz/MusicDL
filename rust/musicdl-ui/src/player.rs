@@ -1,7 +1,15 @@
-use musicdl_core::{error::Result, types::LibraryTrack};
+use musicdl_core::{
+    error::Result,
+    settings::{Settings, TrackTransition},
+    types::LibraryTrack,
+};
 use musicdl_media::audio::Equalizer;
-use musicdl_playback::{Playback, PlaybackSnapshot, PlaybackStatus};
+use musicdl_playback::{
+    Playback, PlaybackQueue, PlaybackSnapshot, PlaybackStatus, QueuePosition, TrackCursor,
+    TrackHandoff,
+};
 use std::{path::PathBuf, sync::Arc};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Audition {
@@ -12,6 +20,9 @@ pub(crate) enum Audition {
 pub(crate) struct Player {
     output: Playback,
     queue: Arc<[LibraryTrack]>,
+    playback_queue: Arc<PlaybackQueue>,
+    transition: TrackTransition,
+    crossfade_seconds: u8,
     index: Option<usize>,
     paused_position: Option<f64>,
     pub audition: Option<Audition>,
@@ -27,6 +38,9 @@ impl Player {
         Self {
             output,
             queue: Arc::default(),
+            playback_queue: Arc::default(),
+            transition: TrackTransition::Off,
+            crossfade_seconds: 5,
             index: None,
             paused_position: None,
             audition: None,
@@ -35,12 +49,26 @@ impl Player {
         }
     }
 
-    pub fn track(&self) -> Option<&LibraryTrack> {
-        self.index.and_then(|index| self.queue.get(index))
+    pub fn set_transition(&mut self, settings: &Settings) {
+        self.transition = settings.track_transition;
+        self.crossfade_seconds = settings.crossfade_seconds;
     }
 
-    pub fn upcoming(&self) -> &[LibraryTrack] {
-        self.index
+    pub(crate) fn index_at(&self, snapshot: &PlaybackSnapshot) -> Option<usize> {
+        snapshot.track_index.or(self.index)
+    }
+
+    pub fn track(&self) -> Option<&LibraryTrack> {
+        self.track_at(&self.snapshot())
+    }
+
+    pub fn track_at(&self, snapshot: &PlaybackSnapshot) -> Option<&LibraryTrack> {
+        self.index_at(snapshot)
+            .and_then(|index| self.queue.get(index))
+    }
+
+    pub fn upcoming_at(&self, snapshot: &PlaybackSnapshot) -> &[LibraryTrack] {
+        self.index_at(snapshot)
             .and_then(|index| self.queue.get(index + 1..))
             .unwrap_or_default()
     }
@@ -49,61 +77,96 @@ impl Player {
         self.output.snapshot()
     }
 
-    pub fn status(&self) -> PlaybackStatus {
+    pub fn subscribe_handoffs(&mut self) -> mpsc::UnboundedReceiver<TrackHandoff> {
+        self.output.subscribe_handoffs()
+    }
+
+    pub fn cursor(&self, snapshot: &PlaybackSnapshot) -> Option<TrackCursor> {
+        self.output.cursor(snapshot.track_index)
+    }
+
+    pub fn rendered_through(&self) -> Option<QueuePosition> {
+        self.playback_queue.rendered_through()
+    }
+
+    pub fn handoff_track(&self, handoff: &TrackHandoff) -> Option<&LibraryTrack> {
+        (self.audition.is_none() && self.output.owns_cursor(&handoff.cursor))
+            .then(|| self.queue.get(handoff.index))
+            .flatten()
+    }
+
+    pub fn status_at(&self, snapshot: &PlaybackSnapshot) -> PlaybackStatus {
         if self.paused_position.is_some() {
             PlaybackStatus::Paused
         } else if self.audition.is_some() {
             PlaybackStatus::Idle
         } else {
-            self.snapshot().status
+            snapshot.status
         }
     }
 
-    pub fn position(&self) -> f64 {
-        self.paused_position
-            .unwrap_or_else(|| self.snapshot().position)
+    pub fn position_at(&self, snapshot: &PlaybackSnapshot) -> f64 {
+        self.paused_position.unwrap_or(snapshot.position)
     }
 
     pub fn play_tracks(&mut self, tracks: Arc<[LibraryTrack]>, index: usize) -> Result<()> {
-        let Some(track) = tracks.get(index) else {
+        if tracks.get(index).is_none() {
             return Ok(());
-        };
-        self.output.play(
-            PathBuf::from(&track.path),
-            0.0,
-            self.equalizer.filter()?,
-            false,
-        )?;
+        }
+        let paths = tracks
+            .iter()
+            .map(|track| PathBuf::from(&track.path))
+            .collect();
+        let playback_queue = Arc::new(PlaybackQueue::new(paths));
+        let filter = self.equalizer.filter()?;
+        self.play_from(playback_queue.clone(), index, 0.0, filter, false)?;
         self.queue = tracks;
+        self.playback_queue = playback_queue;
         self.index = Some(index);
         self.paused_position = None;
         self.audition = None;
         Ok(())
     }
 
-    fn start(&mut self, index: usize, offset: f64, paused: bool) -> Result<()> {
-        let Some(track) = self.queue.get(index) else {
-            return Ok(());
+    fn play_from(
+        &mut self,
+        queue: Arc<PlaybackQueue>,
+        index: usize,
+        offset: f64,
+        filter: Option<String>,
+        paused: bool,
+    ) -> Result<()> {
+        let fade = match self.transition {
+            TrackTransition::Off | TrackTransition::Gapless => 0,
+            TrackTransition::Crossfade | TrackTransition::Smart => self.crossfade_seconds,
         };
-        self.output.play(
-            PathBuf::from(&track.path),
+        self.output.play_queue(
+            queue,
+            index,
             offset,
-            self.equalizer.filter()?,
+            filter,
             paused,
-        )?;
+            (self.transition, fade),
+        )
+    }
+
+    fn start(&mut self, index: usize, offset: f64, paused: bool) -> Result<()> {
+        let filter = self.equalizer.filter()?;
+        self.play_from(self.playback_queue.clone(), index, offset, filter, paused)?;
         self.index = Some(index);
         self.paused_position = None;
         Ok(())
     }
 
     pub fn toggle(&mut self) -> Result<()> {
-        let Some(index) = self.index else {
+        let snapshot = self.snapshot();
+        let Some(index) = self.index_at(&snapshot) else {
             return Ok(());
         };
         if let Some(position) = self.paused_position {
             return self.start(index, position, false);
         }
-        match self.status() {
+        match self.status_at(&snapshot) {
             PlaybackStatus::Playing | PlaybackStatus::Loading => self.output.set_paused(true),
             PlaybackStatus::Paused => self.output.set_paused(false),
             _ => return self.start(index, 0.0, false),
@@ -112,7 +175,8 @@ impl Player {
     }
 
     pub fn skip(&mut self, backward: bool) -> Result<()> {
-        let Some(index) = self.index else {
+        let snapshot = self.snapshot();
+        let Some(index) = self.index_at(&snapshot) else {
             return Ok(());
         };
         let target = if backward {
@@ -127,10 +191,11 @@ impl Player {
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<()> {
-        let Some(index) = self.index else {
+        let snapshot = self.snapshot();
+        let Some(index) = self.index_at(&snapshot) else {
             return Ok(());
         };
-        let position = (self.position() + seconds).max(0.0);
+        let position = (self.position_at(&snapshot) + seconds).max(0.0);
         let limit = self.queue[index].duration;
         let position = if limit.is_finite() && limit > 0.0 {
             position.min((limit - 0.05).max(0.0))
@@ -141,12 +206,17 @@ impl Player {
             self.paused_position = Some(position);
             return Ok(());
         }
-        self.start(index, position, self.status() == PlaybackStatus::Paused)
+        self.start(
+            index,
+            position,
+            self.status_at(&snapshot) == PlaybackStatus::Paused,
+        )
     }
 
     pub fn set_equalizer(&mut self, equalizer: Equalizer) -> Result<()> {
         let filter = equalizer.filter()?;
-        let state = self.status();
+        let snapshot = self.snapshot();
+        let state = self.status_at(&snapshot);
         if self.equalizer != equalizer
             && self.paused_position.is_none()
             && self.audition.is_none()
@@ -154,12 +224,17 @@ impl Player {
                 state,
                 PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Loading
             )
-            && let Some(track) = self.track()
+            && let Some(index) = self.index_at(&snapshot)
         {
-            let path = PathBuf::from(&track.path);
-            let position = self.position();
-            self.output
-                .play(path, position, filter, state == PlaybackStatus::Paused)?;
+            let position = self.position_at(&snapshot);
+            self.play_from(
+                self.playback_queue.clone(),
+                index,
+                position,
+                filter,
+                state == PlaybackStatus::Paused,
+            )?;
+            self.index = Some(index);
         }
         self.equalizer = equalizer;
         Ok(())
@@ -171,11 +246,15 @@ impl Player {
     }
 
     pub fn hold_for_audition(&mut self) {
-        if self.paused_position.is_none() && self.track().is_some() {
-            self.paused_position = Some(if self.status() == PlaybackStatus::Finished {
+        let snapshot = self.snapshot();
+        if self.paused_position.is_none()
+            && let Some(index) = self.index_at(&snapshot)
+        {
+            self.index = Some(index);
+            self.paused_position = Some(if self.status_at(&snapshot) == PlaybackStatus::Finished {
                 0.0
             } else {
-                self.position()
+                self.position_at(&snapshot)
             });
         }
         self.stop_audition();
@@ -205,12 +284,15 @@ impl Player {
         self.output.stop();
         self.index = None;
         self.queue = Arc::default();
+        self.playback_queue = Arc::default();
         self.paused_position = None;
         self.audition = None;
     }
 
     pub fn advance_finished(&mut self) -> Result<()> {
-        if self.status() == PlaybackStatus::Finished
+        let snapshot = self.snapshot();
+        if snapshot.track_index.is_none()
+            && self.status_at(&snapshot) == PlaybackStatus::Finished
             && let Err(error) = self.skip(false)
         {
             self.output.stop();
@@ -230,15 +312,17 @@ pub(crate) enum PlayerFocus {
     Tracks,
     Playlists,
     Transport,
+    Queue,
 }
 
 impl PlayerFocus {
-    pub fn step(self, backward: bool) -> Self {
-        use PlayerFocus::{Playlists, Tracks, Transport};
+    pub fn step(self, backward: bool, queue_expanded: bool) -> Self {
+        use PlayerFocus::{Playlists, Queue, Tracks, Transport};
         match (self, backward) {
+            (Transport, false) | (Tracks, true) if queue_expanded => Queue,
             (Tracks, false) | (Transport, true) => Playlists,
-            (Playlists, false) | (Tracks, true) => Transport,
-            (Transport, false) | (Playlists, true) => Tracks,
+            (Playlists, false) | (Tracks, true) | (Queue, true) => Transport,
+            (Transport, false) | (Playlists, true) | (Queue, false) => Tracks,
         }
     }
 }

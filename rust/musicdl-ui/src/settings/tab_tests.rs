@@ -1,4 +1,5 @@
 use crate::{Dashboard, Tab};
+use crate::{broker::UiEvent, dashboard::DownloadSnapshot};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use musicdl_core::{
     error::Result,
@@ -87,6 +88,29 @@ async fn wait_for_action(dashboard: &mut Dashboard) {
 }
 
 #[tokio::test]
+async fn an_older_dashboard_refresh_cannot_reenable_discord() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut dashboard, app) = fixture(root.path())?;
+    assert!(dashboard.snapshot.settings.discord_presence);
+
+    let pending_refresh = UiEvent::Snapshot(Ok(DownloadSnapshot::default()));
+    app.update_config(serde_json::json!({"discordPresence": false}))?;
+    let saved = app.settings()?;
+    dashboard
+        .broker
+        .events
+        .send(UiEvent::SettingsSaved(Ok(saved)))
+        .ok()
+        .unwrap();
+    dashboard.broker.events.send(pending_refresh).ok().unwrap();
+    dashboard.process_pending();
+    assert!(!dashboard.snapshot.settings.discord_presence);
+    assert!(!load_settings(&app.paths)?.discord_presence);
+    dashboard.shutdown().await?;
+    app.close().await
+}
+
+#[tokio::test]
 async fn settings_is_a_tab_with_inline_editing_and_saved_values() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut dashboard, app) = fixture(root.path())?;
@@ -148,7 +172,7 @@ async fn media_tool_results_stay_in_settings() -> Result<()> {
         },
     )?;
     press(&mut dashboard, KeyCode::F(4));
-    for _ in super::FIELDS {
+    for _ in super::fields(&app.settings()?) {
         press(&mut dashboard, KeyCode::Down);
     }
     press(&mut dashboard, KeyCode::Enter);
@@ -243,7 +267,11 @@ async fn discord_settings_accept_only_an_optional_public_id() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut dashboard, app) = fixture(root.path())?;
     press(&mut dashboard, KeyCode::F(4));
-    for _ in 0..super::FIELDS.len() - 1 {
+    for _ in 0..super::fields(&app.settings()?)
+        .iter()
+        .position(|field| *field == super::Field::DiscordApplicationId)
+        .unwrap()
+    {
         press(&mut dashboard, KeyCode::Down);
     }
     press(&mut dashboard, KeyCode::Enter);
@@ -271,6 +299,70 @@ async fn discord_settings_accept_only_an_optional_public_id() -> Result<()> {
     press(&mut dashboard, KeyCode::Enter);
     wait_for_action(&mut dashboard).await;
     assert!(!load_settings(&app.paths)?.discord_presence);
+    dashboard.shutdown().await?;
+    app.close().await
+}
+
+#[tokio::test]
+async fn transition_settings_save_mode_and_show_duration_for_overlaps() -> Result<()> {
+    use musicdl_core::settings::TrackTransition;
+
+    let root = tempfile::tempdir()?;
+    let (mut dashboard, app) = fixture(root.path())?;
+    press(&mut dashboard, KeyCode::F(4));
+    let page = render(&dashboard, 80, 26);
+    assert!(page.contains("Track transitions · Off"));
+    assert!(!page.contains("Crossfade duration"));
+    let settings = app.settings()?;
+    let row = super::fields(&settings)
+        .iter()
+        .position(|field| *field == super::Field::TrackTransition)
+        .unwrap();
+    for _ in 0..row {
+        press(&mut dashboard, KeyCode::Down);
+    }
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    assert_eq!(
+        load_settings(&app.paths)?.track_transition,
+        TrackTransition::Gapless
+    );
+
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    assert!(render(&dashboard, 80, 26).contains("Crossfade duration · 5 sec"));
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Backspace);
+    dashboard.handle(Event::Paste("13".into()));
+    press(&mut dashboard, KeyCode::Enter);
+    assert!(dashboard.message().contains("1 to 12"));
+    press(&mut dashboard, KeyCode::Esc);
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Backspace);
+    dashboard.handle(Event::Paste("8".into()));
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    let settings = load_settings(&app.paths)?;
+    assert_eq!(settings.track_transition, TrackTransition::Crossfade);
+    assert_eq!(settings.crossfade_seconds, 8);
+    assert!(render(&dashboard, 80, 26).contains("Crossfade duration · 8 sec"));
+
+    press(&mut dashboard, KeyCode::Up);
+    press(&mut dashboard, KeyCode::Enter);
+    press(&mut dashboard, KeyCode::Down);
+    press(&mut dashboard, KeyCode::Enter);
+    wait_for_action(&mut dashboard).await;
+    let settings = load_settings(&app.paths)?;
+    assert_eq!(settings.track_transition, TrackTransition::Smart);
+    assert_eq!(settings.crossfade_seconds, 8);
+    let view = render(&dashboard, 80, 26);
+    assert!(view.contains("Track transitions · Smart"));
+    assert!(view.contains("Crossfade duration · 8 sec"));
     dashboard.shutdown().await?;
     app.close().await
 }

@@ -5,7 +5,7 @@ use crate::{
 };
 use musicdl_core::{
     error::{Error, Result},
-    settings::Settings,
+    settings::{Settings, TrackTransition},
 };
 use musicdl_engine::doctor::DoctorCheck;
 use serde_json::{Value, json};
@@ -23,11 +23,11 @@ pub(crate) struct SettingsPage {
 }
 
 impl SettingsPage {
-    pub fn move_selection(&mut self, backward: bool) {
+    pub fn move_selection(&mut self, backward: bool, config: &Settings) {
         if let Some(checks) = &self.checks {
             move_row(&mut self.check_row, backward, checks.len());
         } else if !self.checking {
-            move_row(&mut self.row, backward, FIELDS.len() + 1);
+            move_row(&mut self.row, backward, fields(config).len() + 1);
         }
     }
 
@@ -38,7 +38,7 @@ impl SettingsPage {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Field {
     Format,
     Theme,
@@ -48,9 +48,11 @@ pub(crate) enum Field {
     PlaylistFolders,
     DiscordPresence,
     DiscordApplicationId,
+    TrackTransition,
+    CrossfadeSeconds,
 }
 
-pub(crate) const FIELDS: [Field; 8] = [
+const FIELDS: [Field; 10] = [
     Field::Format,
     Field::Theme,
     Field::Concurrency,
@@ -59,7 +61,17 @@ pub(crate) const FIELDS: [Field; 8] = [
     Field::PlaylistFolders,
     Field::DiscordPresence,
     Field::DiscordApplicationId,
+    Field::TrackTransition,
+    Field::CrossfadeSeconds,
 ];
+
+pub(crate) fn fields(config: &Settings) -> &'static [Field] {
+    if config.track_transition.uses_crossfade() {
+        &FIELDS
+    } else {
+        &FIELDS[..FIELDS.len() - 1]
+    }
+}
 
 impl Field {
     pub fn label(self) -> &'static str {
@@ -72,12 +84,22 @@ impl Field {
             Self::PlaylistFolders => "Playlist folders",
             Self::DiscordPresence => "Discord presence",
             Self::DiscordApplicationId => "Discord Application ID",
+            Self::TrackTransition => "Track transitions",
+            Self::CrossfadeSeconds => "Crossfade duration",
         }
     }
 
     pub fn value(self, config: &Settings) -> String {
         match self {
             Self::Format => config.format.to_uppercase(),
+            Self::TrackTransition => match config.track_transition {
+                TrackTransition::Off => "Off",
+                TrackTransition::Gapless => "Gapless",
+                TrackTransition::Crossfade => "Crossfade",
+                TrackTransition::Smart => "Smart",
+            }
+            .into(),
+            Self::CrossfadeSeconds => format!("{} sec", config.crossfade_seconds),
             Self::Theme => config.theme.clone(),
             Self::Concurrency => config.concurrency.to_string(),
             Self::DownloadDirectory => config.downloads_dir.clone(),
@@ -97,6 +119,23 @@ impl Field {
 
     pub fn editor(self, config: &Settings) -> Modal {
         let (kind, message, options, initial) = match self {
+            Self::TrackTransition => (
+                PromptKind::Select,
+                self.label(),
+                choices(&[
+                    ("off", "Off"),
+                    ("gapless", "Gapless"),
+                    ("crossfade", "Crossfade"),
+                    ("smart", "Smart"),
+                ]),
+                self.value(config).to_ascii_lowercase(),
+            ),
+            Self::CrossfadeSeconds => (
+                PromptKind::Text,
+                "Crossfade duration in seconds (1–12)",
+                Vec::new(),
+                config.crossfade_seconds.to_string(),
+            ),
             Self::Format => (
                 PromptKind::Select,
                 self.label(),
@@ -158,6 +197,23 @@ impl Field {
     pub fn patch(self, reply: PromptReply) -> Result<Value> {
         Ok(match (self, reply) {
             (Self::Format, PromptReply::Text(value)) => json!({ "format": value }),
+            (Self::TrackTransition, PromptReply::Text(value)) => {
+                json!({ "trackTransition": value })
+            }
+            (Self::CrossfadeSeconds, PromptReply::Text(value)) => {
+                let seconds = value
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|seconds| (1..=12).contains(seconds))
+                    .ok_or_else(|| {
+                        Error::new(
+                            "CONFIG",
+                            "Crossfade duration must be an integer from 1 to 12.",
+                        )
+                    })?;
+                json!({ "crossfadeSeconds": seconds })
+            }
             (Self::Theme, PromptReply::Text(value)) => json!({ "theme": value }),
             (Self::Concurrency, PromptReply::Text(value)) => {
                 json!({ "concurrency": numeric_input(&value)? })

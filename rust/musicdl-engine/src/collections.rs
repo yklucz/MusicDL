@@ -1,13 +1,12 @@
 use musicdl_core::{
     error::{Error, Result},
-    safety::{contained, expand_path, safe_segment},
+    safety::{contained, expand_path, hash_bytes, safe_segment},
     settings::Settings,
     store::{Store, StoreTransaction},
     types::{Collection, CollectionDestination, Track},
 };
 use musicdl_library::path_text;
 use musicdl_media::audio::filename_for;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -28,7 +27,7 @@ pub fn collection_key(collection: &Collection) -> Result<String> {
         &host
     };
     let identity = serde_json::to_vec(&(provider, &collection.kind, &collection.id))?;
-    Ok(format!("{:x}", Sha256::digest(identity)))
+    Ok(hash_bytes(&identity))
 }
 
 pub fn collection_directory(destination: &CollectionDestination) -> Result<PathBuf> {

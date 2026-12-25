@@ -31,6 +31,7 @@ CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status,created_at);
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(next_attempt_at,created_at) WHERE status IN ('queued','retrying');
 CREATE INDEX IF NOT EXISTS jobs_original_output ON jobs(output_path) WHERE status='completed' AND format='original';
 CREATE INDEX IF NOT EXISTS jobs_completed_output ON jobs(output_path,format) WHERE status='completed';
+CREATE INDEX IF NOT EXISTS jobs_completed_hash ON jobs(file_hash) WHERE status='completed' AND file_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS playlists (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS playlist_tracks (playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE, track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE, position INTEGER NOT NULL, PRIMARY KEY(playlist_id,track_id), UNIQUE(playlist_id,position));
 CREATE TABLE IF NOT EXISTS download_playlists (id TEXT PRIMARY KEY,name TEXT NOT NULL,tracks_json TEXT NOT NULL,playlist_id TEXT NOT NULL,output_path TEXT NOT NULL,status TEXT NOT NULL,error TEXT);
@@ -371,6 +372,18 @@ impl Store {
                 |row| Ok(row.get::<_, Option<String>>(0)?),
             )
             .map(Option::flatten)
+        })
+    }
+    pub fn completed_artwork_for_hash(&self, file_hash: &str) -> Result<Vec<String>> {
+        self.with(|tx| {
+            all(
+                tx.connection,
+                "SELECT DISTINCT json_extract(track_json,'$.artworkUrl') AS artwork FROM jobs
+                 WHERE status='completed' AND file_hash=? AND output_path IS NOT NULL
+                   AND artwork IS NOT NULL AND artwork <> ''",
+                [file_hash],
+                |row| Ok(row.get::<_, String>(0)?),
+            )
         })
     }
     pub fn update_job(&self, id: &str, patch: &JobPatch) -> Result<()> {

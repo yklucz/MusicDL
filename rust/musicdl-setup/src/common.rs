@@ -1,10 +1,9 @@
 use crate::Options;
 use musicdl_core::{
     error::{Error, Result},
-    safety::{expand_path, home_dir, redact},
+    http::blocking_client_builder,
+    safety::{expand_path, hash_bytes, home_dir, redact},
 };
-use reqwest::blocking::Client;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -296,7 +295,7 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     if !url.starts_with("https://") {
         return Err(fail("Installer downloads require HTTPS."));
     }
-    let client = Client::builder()
+    let client = blocking_client_builder()
         .timeout(Duration::from_secs(120))
         .https_only(true)
         .user_agent("MusicDL-installer")
@@ -328,7 +327,7 @@ pub(crate) fn verified(url: &str, name: &str, checksum_suffix: &str) -> Result<V
 }
 
 fn check_digest(name: &str, body: &[u8], expected: &str) -> Result<()> {
-    if format!("{:x}", Sha256::digest(body)) != expected {
+    if hash_bytes(body) != expected {
         return Err(fail(format!(
             "SHA256 verification failed for {name}; nothing was installed."
         )));

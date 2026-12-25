@@ -2,21 +2,29 @@
 
 mod decode;
 mod output;
+mod sequence;
+mod smart;
 
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use musicdl_core::{
     error::{Error, Result},
     safety::redact,
+    settings::TrackTransition,
 };
 use tempfile::TempDir;
-use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    sync::{OnceCell, mpsc, watch},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +42,106 @@ pub struct PlaybackSnapshot {
     pub status: PlaybackStatus,
     pub position: f64,
     pub error: Option<String>,
+    pub track_index: Option<usize>,
+}
+
+/// A queue and the furthest entry reached by any of its playback sessions.
+#[derive(Default)]
+pub struct PlaybackQueue {
+    paths: Arc<[PathBuf]>,
+    // Zero means no audio has been rendered. Otherwise this is the index plus one.
+    rendered_through: AtomicUsize,
+}
+
+impl PlaybackQueue {
+    pub fn new(paths: Arc<[PathBuf]>) -> Self {
+        Self {
+            paths,
+            ..Self::default()
+        }
+    }
+
+    pub fn rendered_through(self: &Arc<Self>) -> Option<QueuePosition> {
+        let index = self
+            .rendered_through
+            .load(Ordering::Acquire)
+            .checked_sub(1)?;
+        Some(QueuePosition {
+            queue: self.clone(),
+            index,
+        })
+    }
+
+    fn mark_rendered(&self, index: usize) {
+        let through = index + 1;
+        if through > self.rendered_through.load(Ordering::Relaxed) {
+            self.rendered_through.fetch_max(through, Ordering::Release);
+        }
+    }
+}
+
+/// A queue entry that retains its identity when the decoder restarts.
+#[derive(Clone)]
+pub struct QueuePosition {
+    queue: Arc<PlaybackQueue>,
+    index: usize,
+}
+
+impl QueuePosition {
+    pub fn is_at_or_before(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.queue, &other.queue) && self.index <= other.index
+    }
+}
+
+/// Identifies a track in one playback session, including repeated queue entries.
+#[derive(Clone)]
+pub struct TrackCursor {
+    session: Arc<Session>,
+    index: Option<usize>,
+}
+
+impl PartialEq for TrackCursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && Arc::ptr_eq(&self.session, &other.session)
+    }
+}
+
+impl Eq for TrackCursor {}
+
+impl std::fmt::Debug for TrackCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("TrackCursor")
+            .field(&self.index)
+            .finish()
+    }
+}
+
+impl TrackCursor {
+    pub fn queue_position(&self) -> Option<QueuePosition> {
+        let start = self.session.queue_start.as_ref()?;
+        Some(QueuePosition {
+            queue: start.queue.clone(),
+            index: self.index.unwrap_or(start.index),
+        })
+    }
+
+    pub fn is_playing(&self) -> bool {
+        let session = &self.session;
+        !session.stopped.load(Ordering::Acquire)
+            && !session.paused.load(Ordering::Acquire)
+            && session.ready.load(Ordering::Acquire)
+            && !session.drained.load(Ordering::Acquire)
+            && session.error.get().is_none()
+            && session.track_index.load(Ordering::SeqCst) == self.index.unwrap_or(usize::MAX)
+    }
+}
+
+pub struct TrackHandoff {
+    pub cursor: TrackCursor,
+    pub index: usize,
+    pub position: f64,
+    pub played_at: Instant,
 }
 
 struct Session {
@@ -45,6 +153,11 @@ struct Session {
     drained: AtomicBool,
     sample_rate: AtomicU32,
     frames_played: AtomicU64,
+    queue_frames_played: AtomicU64,
+    track_index: AtomicUsize,
+    clock_sequence: AtomicUsize,
+    initial_index: usize,
+    queue_start: Option<QueuePosition>,
     error: OnceLock<String>,
 }
 
@@ -59,7 +172,34 @@ impl Session {
             drained: AtomicBool::new(false),
             sample_rate: AtomicU32::new(0),
             frames_played: AtomicU64::new(0),
+            queue_frames_played: AtomicU64::new(0),
+            track_index: AtomicUsize::new(usize::MAX),
+            clock_sequence: AtomicUsize::new(0),
+            initial_index: usize::MAX,
+            queue_start: None,
             error: OnceLock::new(),
+        }
+    }
+
+    fn publish_position(&self, index: usize, frames: u64) {
+        if let Some(start) = &self.queue_start {
+            start.queue.mark_rendered(index);
+        }
+        // Only the device callback writes this pair. Readers retry if it changed.
+        self.clock_sequence.fetch_add(1, Ordering::SeqCst);
+        self.track_index.store(index, Ordering::SeqCst);
+        self.frames_played.store(frames, Ordering::SeqCst);
+        self.clock_sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn position_frames(&self) -> (usize, u64) {
+        loop {
+            let before = self.clock_sequence.load(Ordering::SeqCst);
+            let index = self.track_index.load(Ordering::SeqCst);
+            let frames = self.frames_played.load(Ordering::SeqCst);
+            if before.is_multiple_of(2) && before == self.clock_sequence.load(Ordering::SeqCst) {
+                return (index, frames);
+            }
         }
     }
 
@@ -76,11 +216,17 @@ impl Session {
         } else {
             PlaybackStatus::Playing
         };
-        let frames = self.frames_played.load(Ordering::Acquire);
+        let (index, frames) = self.position_frames();
+        let start = if index == self.initial_index {
+            self.start
+        } else {
+            0.0
+        };
         let sample_rate = self.sample_rate.load(Ordering::Relaxed).max(1);
         PlaybackSnapshot {
             status,
-            position: self.start + frames as f64 / f64::from(sample_rate),
+            position: start + frames as f64 / f64::from(sample_rate),
+            track_index: (index != usize::MAX).then_some(index),
             error,
         }
     }
@@ -93,6 +239,8 @@ struct Request {
     session: Arc<Session>,
     // Keep the audition file alive until its decoder has closed it.
     _temporary: Option<TempDir>,
+    sequence: Option<sequence::Sequence>,
+    seek_mode: decode::SeekMode,
 }
 
 // One replaceable slot bounds pending work. The worker takes the request so its
@@ -110,6 +258,7 @@ pub struct Playback {
     volume: Arc<AtomicU8>,
     current: Option<Arc<Session>>,
     worker: Option<Worker>,
+    handoffs: Option<mpsc::UnboundedSender<TrackHandoff>>,
 }
 
 impl Playback {
@@ -119,6 +268,7 @@ impl Playback {
             volume: Arc::new(AtomicU8::new(100)),
             current: None,
             worker: None,
+            handoffs: None,
         }
     }
 
@@ -137,8 +287,58 @@ impl Playback {
             duration: None,
             session: Arc::new(Session::new(start, paused)),
             _temporary: None,
+            sequence: None,
+            seek_mode: decode::SeekMode::default(),
         };
         self.queue(request)
+    }
+
+    /// Play a queue entry and apply the selected transition on the output stream.
+    pub fn play_queue(
+        &mut self,
+        queue: Arc<PlaybackQueue>,
+        index: usize,
+        start: f64,
+        filter: Option<String>,
+        paused: bool,
+        (transition, fade_seconds): (TrackTransition, u8),
+    ) -> Result<()> {
+        let path = queue
+            .paths
+            .get(index)
+            .ok_or_else(|| {
+                Error::new(
+                    "PLAYBACK_QUEUE",
+                    "The selected track is missing from the queue.",
+                )
+            })?
+            .clone();
+        let mut session = Session::new(start, paused);
+        let sequence = (transition != TrackTransition::Off).then(|| {
+            session.initial_index = index;
+            session.track_index.store(index, Ordering::Relaxed);
+            sequence::Sequence {
+                paths: queue.paths.clone(),
+                index,
+                fade_seconds: if transition.uses_crossfade() {
+                    fade_seconds.min(12)
+                } else {
+                    0
+                },
+                smart: transition == TrackTransition::Smart,
+                handoffs: self.handoffs.clone(),
+            }
+        });
+        session.queue_start = Some(QueuePosition { queue, index });
+        self.queue(Request {
+            path,
+            filter,
+            duration: None,
+            session: Arc::new(session),
+            _temporary: None,
+            sequence,
+            seek_mode: decode::SeekMode::default(),
+        })
     }
 
     /// Play a local excerpt, retaining ownership of any temporary render.
@@ -155,13 +355,15 @@ impl Playback {
             duration: Some(duration),
             session: Arc::new(Session::new(start, false)),
             _temporary: temporary,
+            sequence: None,
+            seek_mode: decode::SeekMode::default(),
         };
         self.queue(request)
     }
 
     fn queue(&mut self, request: Request) -> Result<()> {
         if let Some(current) = self.current.take() {
-            current.stopped.store(true, Ordering::Relaxed);
+            current.stopped.store(true, Ordering::Release);
         }
         let start = request.session.start;
         let validation_error = if !start.is_finite() || start < 0.0 {
@@ -220,7 +422,7 @@ impl Playback {
 
     pub fn set_paused(&mut self, paused: bool) {
         if let Some(session) = &self.current {
-            session.paused.store(paused, Ordering::Relaxed);
+            session.paused.store(paused, Ordering::Release);
         }
     }
 
@@ -230,7 +432,7 @@ impl Playback {
 
     pub fn stop(&mut self) {
         if let Some(session) = self.current.take() {
-            session.stopped.store(true, Ordering::Relaxed);
+            session.stopped.store(true, Ordering::Release);
         }
         if let Some(worker) = &self.worker {
             worker.requests.send_replace(PendingRequest::default());
@@ -243,9 +445,29 @@ impl Playback {
                 status: PlaybackStatus::Idle,
                 position: 0.0,
                 error: None,
+                track_index: None,
             },
             |session| session.snapshot(),
         )
+    }
+
+    pub fn subscribe_handoffs(&mut self) -> mpsc::UnboundedReceiver<TrackHandoff> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.handoffs = Some(sender);
+        receiver
+    }
+
+    pub fn cursor(&self, index: Option<usize>) -> Option<TrackCursor> {
+        self.current.as_ref().map(|session| TrackCursor {
+            session: session.clone(),
+            index,
+        })
+    }
+
+    pub fn owns_cursor(&self, cursor: &TrackCursor) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(session, &cursor.session))
     }
 
     /// Stop playback and wait for any decoder process to be reaped.
@@ -261,7 +483,7 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         if let Some(session) = &self.current {
-            session.stopped.store(true, Ordering::Relaxed);
+            session.stopped.store(true, Ordering::Release);
         }
     }
 }
@@ -271,11 +493,13 @@ async fn run_worker(
     ffmpeg: String,
     volume: Arc<AtomicU8>,
 ) {
+    let seek_mode = OnceCell::new();
     while requests.changed().await.is_ok() {
         let request = requests.borrow_and_update().0.lock().unwrap().take();
-        let Some(request) = request else { continue };
+        let Some(mut request) = request else { continue };
+        let session = request.session.clone();
         let cancel = CancellationToken::new();
-        let playback = run_request(&request, &ffmpeg, volume.clone(), &cancel);
+        let playback = run_request(&mut request, &ffmpeg, &seek_mode, volume.clone(), &cancel);
         tokio::pin!(playback);
         // Wait for teardown before starting another device stream or decoder.
         let result = tokio::select! {
@@ -292,14 +516,15 @@ async fn run_worker(
             result = &mut playback => result,
         };
         if let Err(error) = result {
-            let _ = request.session.error.set(error.message);
+            let _ = session.error.set(error.message);
         }
     }
 }
 
 async fn run_request(
-    request: &Request,
+    request: &mut Request,
     ffmpeg: &str,
+    seek_mode: &OnceCell<decode::SeekMode>,
     volume: Arc<AtomicU8>,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -308,14 +533,26 @@ async fn run_request(
         _ = cancel.cancelled() => return Ok(()),
         result = decode::local_input(&request.path) => result?,
     };
+    if request.session.start > 0.0 {
+        request.seek_mode = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            mode = seek_mode.get_or_init(|| decode::SeekMode::detect(ffmpeg)) => *mode,
+        };
+    }
     let session = request.session.clone();
-    let output = tokio::task::spawn_blocking(move || output::open(session, volume))
+    let queued = request.sequence.is_some();
+    let output = tokio::task::spawn_blocking(move || output::open(session, volume, queued))
         .await
         .map_err(|_| Error::new("PLAYBACK_DEVICE", "Could not initialize audio output."))??;
     if cancel.is_cancelled() {
         return Ok(());
     }
-    decode::play(ffmpeg, input, request, output, cancel).await
+    if let Some(sequence) = &request.sequence {
+        sequence::play(ffmpeg, input, request, sequence, output, cancel).await
+    } else {
+        decode::play(ffmpeg, input, request, output, cancel).await
+    }
 }
 
 fn diagnostic(message: &str) -> String {
@@ -342,6 +579,48 @@ mod tests {
         playback.stop();
         assert_eq!(playback.snapshot().status, PlaybackStatus::Idle);
         assert!(playback.worker.is_none());
+    }
+
+    #[tokio::test]
+    async fn seeking_keeps_the_private_queue_entry_across_decoder_sessions() -> Result<()> {
+        // Repeated filenames are distinct queue entries. Simulate consumption
+        // directly before yielding to the worker so no audio device is needed.
+        let paths: Arc<[PathBuf]> =
+            [PathBuf::from("fixture.wav"), PathBuf::from("fixture.wav")].into();
+        for transition in [
+            (TrackTransition::Gapless, 0),
+            (TrackTransition::Crossfade, 5),
+        ] {
+            let queue = Arc::new(PlaybackQueue::new(paths.clone()));
+            let mut playback = Playback::new("ffmpeg".into());
+            playback.play_queue(queue.clone(), 0, 0.0, None, false, transition)?;
+            assert!(queue.rendered_through().is_none());
+
+            playback.current.as_ref().unwrap().publish_position(0, 100);
+            let original = playback.cursor(Some(0)).unwrap();
+            let cutoff = queue.rendered_through().unwrap();
+
+            playback.play_queue(queue.clone(), 0, 0.5, None, false, transition)?;
+            let sought = playback.cursor(Some(0)).unwrap();
+            assert_ne!(original, sought);
+            assert!(!original.is_playing());
+            assert_eq!(playback.snapshot().status, PlaybackStatus::Loading);
+            let entry = sought.queue_position().unwrap();
+            assert!(entry.is_at_or_before(&cutoff));
+            assert!(entry.is_at_or_before(&queue.rendered_through().unwrap()));
+
+            playback.current.as_ref().unwrap().publish_position(1, 1);
+            let next = playback.cursor(Some(1)).unwrap().queue_position().unwrap();
+            assert!(!next.is_at_or_before(&cutoff));
+
+            let new_queue = Arc::new(PlaybackQueue::new(paths.clone()));
+            playback.play_queue(new_queue.clone(), 0, 0.0, None, false, transition)?;
+            assert!(new_queue.rendered_through().is_none());
+            let replayed = playback.cursor(Some(0)).unwrap().queue_position().unwrap();
+            assert!(!replayed.is_at_or_before(&cutoff));
+            playback.shutdown().await;
+        }
+        Ok(())
     }
 
     #[tokio::test]
