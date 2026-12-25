@@ -779,7 +779,10 @@ mod tests {
         assert_eq!(cover.artwork(&store).as_deref(), Some(new_url));
 
         // A cross-filesystem move can assign a new modification time to identical bytes.
-        fs::File::open(&new_path)?.set_modified(std::time::UNIX_EPOCH)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&new_path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
         assert_eq!(cover.artwork(&store).as_deref(), Some(new_url));
 
         let earlier_copy = root.path().join("previous-copy.mp3");
