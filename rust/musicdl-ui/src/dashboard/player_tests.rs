@@ -7,7 +7,7 @@ use musicdl_core::{
 use musicdl_media::{lyrics::TimedLine, process::ProcessRunner};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Modifier};
 
-fn player_fixture(root: &Path) -> Result<Dashboard> {
+fn empty_player(root: &Path) -> Result<Dashboard> {
     let paths = AppPaths {
         config: root.into(),
         state: root.into(),
@@ -18,7 +18,11 @@ fn player_fixture(root: &Path) -> Result<Dashboard> {
     };
     let store = Store::open(&paths.database)?;
     let app = MusicDL::new(defaults(root), paths, store, Arc::new(ProcessRunner));
-    let mut dashboard = Dashboard::new(app, Tab::Player)?;
+    Dashboard::new(app, Tab::Player)
+}
+
+fn player_fixture(root: &Path) -> Result<Dashboard> {
+    let mut dashboard = empty_player(root)?;
     let tracks: Arc<[LibraryTrack]> = (1..=16)
         .map(|number| LibraryTrack {
             id: number.to_string(),
@@ -47,9 +51,13 @@ fn player_fixture(root: &Path) -> Result<Dashboard> {
     ]));
     dashboard.library = Some(LibrarySnapshot {
         query: dashboard.library_query(),
-        revision: (0, 0),
+        index: LibraryIndex {
+            revision: (0, 0),
+            tracks: tracks.clone(),
+            playlists: Arc::from([]),
+        },
+        checked_at: Instant::now(),
         tracks,
-        playlists: Vec::new(),
     });
     dashboard.track_row = 1;
     Ok(dashboard)
@@ -73,6 +81,66 @@ fn lines(screen: &Buffer, from: u16) -> Vec<String> {
                 .collect::<String>()
         })
         .collect()
+}
+
+async fn refresh_library(dashboard: &mut Dashboard) {
+    dashboard.refresh_library();
+    while dashboard.library_pending {
+        dashboard.pump().await;
+    }
+}
+
+#[tokio::test]
+async fn external_file_deletion_refreshes_the_player_without_erasing_playlist_entries() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let mut dashboard = empty_player(root.path())?;
+    let removed = root.path().join("removed.wav");
+    let kept = root.path().join("kept.wav");
+    let app = dashboard.app.clone();
+    for (id, path) in [("removed", &removed), ("kept", &kept)] {
+        std::fs::write(path, b"fixture")?;
+        app.store.upsert_track(&LibraryTrack {
+            id: id.into(),
+            path: path.to_string_lossy().into_owned(),
+            title: id.into(),
+            ..LibraryTrack::default()
+        })?;
+    }
+    let playlist = app.playlists.create("Favorites")?;
+    app.playlists
+        .add(&playlist.id, &["removed".into(), "kept".into()])?;
+    let revision = app.store.library_revision()?;
+
+    for view in [None, Some(playlist.id.clone())] {
+        dashboard.playlist = view;
+        refresh_library(&mut dashboard).await;
+        assert_eq!(dashboard.library_tracks().len(), 2);
+        dashboard.track_row = dashboard
+            .library_tracks()
+            .iter()
+            .position(|track| track.id == "kept")
+            .unwrap();
+
+        std::fs::remove_file(&removed)?;
+        assert_eq!(app.store.library_revision()?, revision);
+        dashboard.library.as_mut().unwrap().checked_at -= LIBRARY_FILE_CHECK_INTERVAL;
+        refresh_library(&mut dashboard).await;
+        assert_eq!(dashboard.library_tracks().len(), 1);
+        assert_eq!(dashboard.library_tracks()[dashboard.track_row].id, "kept");
+        assert!(app.store.track("removed")?.is_some());
+        assert_eq!(app.store.playlist_tracks(&playlist.id)?.len(), 2);
+
+        std::fs::write(&removed, b"fixture")?;
+        dashboard.library.as_mut().unwrap().checked_at -= LIBRARY_FILE_CHECK_INTERVAL;
+        refresh_library(&mut dashboard).await;
+        assert_eq!(dashboard.library_tracks().len(), 2);
+        if dashboard.playlist.is_some() {
+            assert_eq!(dashboard.library_tracks()[0].id, "removed");
+            assert_eq!(dashboard.library_tracks()[1].id, "kept");
+        }
+    }
+    dashboard.shutdown().await
 }
 
 #[tokio::test]

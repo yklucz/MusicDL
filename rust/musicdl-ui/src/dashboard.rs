@@ -23,7 +23,7 @@ use musicdl_core::{
     types::{HistoryEntry, Job, LibraryTrack, LocalPlaylist},
 };
 use musicdl_engine::{DownloadFlags, MusicDL};
-use musicdl_library::library::Corrections;
+use musicdl_library::library::{Corrections, available_tracks};
 use musicdl_media::{
     audio::TuneOptions,
     lyrics::{PlaybackLyrics, for_playback},
@@ -33,7 +33,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc,
@@ -44,6 +44,8 @@ use tui_input::{Input, backend::crossterm::EventHandler};
 
 #[cfg(test)]
 mod player_tests;
+
+const LIBRARY_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -83,11 +85,18 @@ pub(crate) struct LibraryQuery {
     playlist: Option<String>,
 }
 
-pub(crate) struct LibrarySnapshot {
-    query: LibraryQuery,
+#[derive(Clone)]
+struct LibraryIndex {
     revision: (u64, i64),
     tracks: Arc<[LibraryTrack]>,
-    playlists: Vec<(LocalPlaylist, i64)>,
+    playlists: Arc<[(LocalPlaylist, i64)]>,
+}
+
+pub(crate) struct LibrarySnapshot {
+    query: LibraryQuery,
+    index: LibraryIndex,
+    checked_at: Instant,
+    tracks: Arc<[LibraryTrack]>,
 }
 
 pub struct Dashboard {
@@ -206,6 +215,9 @@ impl Dashboard {
     pub fn refresh(&mut self) {
         self.refresh_downloads();
         self.refresh_library();
+        if self.tab == Tab::Player {
+            self.player.refresh_queue_files();
+        }
     }
 
     fn refresh_downloads(&mut self) {
@@ -255,7 +267,7 @@ impl Dashboard {
     pub(crate) fn library_playlists(&self) -> &[(LocalPlaylist, i64)] {
         self.library
             .as_ref()
-            .map_or(&[], |snapshot| snapshot.playlists.as_slice())
+            .map_or(&[], |snapshot| snapshot.index.playlists.as_ref())
     }
 
     fn refresh_library(&mut self) {
@@ -267,39 +279,59 @@ impl Dashboard {
             return;
         }
         self.library_pending = true;
-        let revision = self
+        let cached = self
             .library
             .as_ref()
             .filter(|_| self.library_ready())
-            .map(|snapshot| snapshot.revision);
+            .map(|snapshot| (snapshot.index.clone(), snapshot.checked_at));
         let app = self.app.clone();
         let query = self.library_query();
         let requested = query.clone();
         self.tasks.spawn(async move {
             let result = tokio::task::spawn_blocking(move || -> Result<Option<LibrarySnapshot>> {
                 let current = app.store.library_revision()?;
-                if revision == Some(current) {
-                    return Ok(None);
-                }
-                let tracks: Vec<_> = if let Some(id) = &requested.playlist {
-                    let needle = requested.filter.to_lowercase();
-                    app.store
-                        .playlist_tracks(id)?
-                        .into_iter()
-                        .filter(|track| {
-                            [&track.title, &track.artist, &track.album]
-                                .iter()
-                                .any(|value| value.to_lowercase().contains(&needle))
-                        })
-                        .collect()
+                let index = match cached {
+                    Some((index, checked_at)) if index.revision == current => {
+                        if checked_at.elapsed() < LIBRARY_FILE_CHECK_INTERVAL {
+                            return Ok(None);
+                        }
+                        index
+                    }
+                    _ => {
+                        let tracks: Vec<_> = if let Some(id) = &requested.playlist {
+                            let needle = requested.filter.to_lowercase();
+                            app.store
+                                .playlist_tracks(id)?
+                                .into_iter()
+                                .filter(|track| {
+                                    [&track.title, &track.artist, &track.album]
+                                        .iter()
+                                        .any(|value| value.to_lowercase().contains(&needle))
+                                })
+                                .collect()
+                        } else {
+                            app.store.library(&requested.filter)?
+                        };
+                        LibraryIndex {
+                            revision: current,
+                            tracks: tracks.into(),
+                            playlists: app.store.playlist_counts()?.into(),
+                        }
+                    }
+                };
+                // File changes can leave the database revision untouched. Keep the
+                // index so an unavailable file can reappear with its original ID.
+                let available: Vec<_> = available_tracks(&index.tracks).collect();
+                let tracks = if available.len() == index.tracks.len() {
+                    Arc::clone(&index.tracks)
                 } else {
-                    app.store.library(&requested.filter)?
+                    available.into_iter().cloned().collect()
                 };
                 Ok(Some(LibrarySnapshot {
                     query: requested,
-                    revision: current,
-                    tracks: tracks.into(),
-                    playlists: app.store.playlist_counts()?,
+                    index,
+                    checked_at: Instant::now(),
+                    tracks,
                 }))
             })
             .await
@@ -499,6 +531,7 @@ impl Dashboard {
             .unwrap_or(0);
         if let Some(playlist) = self.highlighted_playlist() {
             self.playlist_row = snapshot
+                .index
                 .playlists
                 .iter()
                 .position(|(item, _)| item.id == playlist.id)
@@ -917,9 +950,17 @@ impl Dashboard {
     }
 
     fn play_selected_track(&mut self) -> Result<()> {
-        if let Some(snapshot) = self.library.as_ref().filter(|_| self.library_ready()) {
+        if let Some(snapshot) = self.library.as_ref().filter(|_| self.library_ready())
+            && let Some(track) = snapshot.tracks.get(self.track_row)
+            && let Some(index) = snapshot
+                .index
+                .tracks
+                .iter()
+                .position(|entry| entry.id == track.id)
+        {
             self.player
-                .play_tracks(snapshot.tracks.clone(), self.track_row)?;
+                .play_tracks(snapshot.index.tracks.clone(), index)?;
+            self.player.refresh_queue_files();
             self.player_queue_row = 0;
         }
         Ok(())

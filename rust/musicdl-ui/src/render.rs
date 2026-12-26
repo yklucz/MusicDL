@@ -925,7 +925,7 @@ fn library_browser(
             if !state.library_ready() {
                 "Updating library…"
             } else if state.filter.value().is_empty() {
-                "No indexed tracks here. Press i to import."
+                "No available tracks here. Press i to import."
             } else {
                 "No matching tracks"
             },
@@ -1023,7 +1023,7 @@ fn now_playing(
             track_area,
         );
     }
-    player_queue(frame, queue, state, next, theme);
+    player_queue(frame, queue, state, &next, theme);
 }
 
 fn player_track_header(
@@ -1077,7 +1077,7 @@ fn player_queue(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &Dashboard,
-    next: &[LibraryTrack],
+    next: &[&LibraryTrack],
     theme: Theme,
 ) {
     if area.is_empty() {

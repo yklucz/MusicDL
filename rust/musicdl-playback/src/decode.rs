@@ -18,18 +18,43 @@ use crate::{
     output::{self, Format, Output},
 };
 
+pub(crate) fn missing_file(metadata: &std::io::Result<std::fs::Metadata>) -> bool {
+    match metadata {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
+pub(crate) async fn path_missing(path: &Path) -> bool {
+    missing_file(&tokio::fs::metadata(path).await)
+}
+
+fn missing_error() -> Error {
+    Error::new(
+        "PLAYBACK_MISSING",
+        "Could not open the selected audio file. The file is missing or is no longer a regular file.",
+    )
+}
+
+pub(crate) async fn report_missing_input(result: Result<()>, path: &Path) -> Result<()> {
+    if result
+        .as_ref()
+        .is_err_and(|err| err.code == "PLAYBACK_DECODE")
+        && path_missing(path).await
+    {
+        return Err(missing_error());
+    }
+    result
+}
+
 pub(crate) async fn local_input(path: &Path) -> Result<OsString> {
     let absolute =
         std::path::absolute(path).map_err(|error| io_error("Invalid audio file path.", error))?;
-    let metadata = tokio::fs::metadata(&absolute)
-        .await
-        .map_err(|error| io_error("Could not open the selected audio file.", error))?;
-    if !metadata.is_file() {
-        return Err(Error::new(
-            "PLAYBACK_FILE",
-            "The selected audio path is not a regular file.",
-        ));
+    let metadata = tokio::fs::metadata(&absolute).await;
+    if missing_file(&metadata) {
+        return Err(missing_error());
     }
+    metadata.map_err(|error| io_error("Could not open the selected audio file.", error))?;
     let mut input = OsString::from("file:");
     input.push(absolute);
     Ok(input)
@@ -161,7 +186,7 @@ pub(crate) async fn play(
             }
         })?;
     let session = &request.session;
-    feed(
+    let result = feed(
         &mut child,
         &mut output.samples,
         output.format,
@@ -169,7 +194,8 @@ pub(crate) async fn play(
         &mut output.errors,
         cancel,
     )
-    .await?;
+    .await;
+    report_missing_input(result, &request.path).await?;
     session.decoded.store(true, Ordering::Release);
     session.ready.store(true, Ordering::Release);
 

@@ -40,6 +40,12 @@ pub struct Corrections {
 
 pub type ImportProgress = Arc<dyn Fn(usize, &Path) + Send + Sync>;
 
+pub fn available_tracks(tracks: &[LibraryTrack]) -> impl Iterator<Item = &LibraryTrack> {
+    tracks
+        .iter()
+        .filter(|track| Path::new(&track.path).is_file())
+}
+
 impl Library {
     pub fn new(store: Store, audio: Arc<AudioProcessor>) -> Self {
         Self { store, audio }
