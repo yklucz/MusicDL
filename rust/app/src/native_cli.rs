@@ -7,7 +7,7 @@ use musicdl_core::{
 use musicdl_engine::{DownloadFlags, LocalPlaylistRequest, MusicDL, doctor::doctor};
 use musicdl_library::{
     devices::{ExportOptions, execute_export, plan_export},
-    library::Corrections,
+    library::{Corrections, available_tracks},
     path_text,
 };
 use musicdl_ui::{CliPrompts, Tab, launch_dashboard};
@@ -1012,11 +1012,12 @@ async fn library_command(
             print(&format!("Exported {}", file.display()))?;
         }
         _ => {
-            let tracks = app.store.library(&list(options, "query").join(" "))?;
+            let indexed = app.store.library(&list(options, "query").join(" "))?;
+            let tracks: Vec<_> = available_tracks(&indexed).collect();
             if enabled(options, "json") {
                 json(&tracks)?;
             } else {
-                print(&format!("{} indexed tracks", tracks.len()))?;
+                print(&format!("{} available tracks", tracks.len()))?;
                 for track in tracks {
                     print(&format!(
                         "{}  {} — {} · {} · {:.0} kb/s\n          {}",

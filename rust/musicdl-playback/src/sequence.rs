@@ -40,6 +40,7 @@ struct Song {
     frames: usize,
     task: Option<JoinHandle<Result<()>>>,
     outcome: Option<Result<()>>,
+    cancel: CancellationToken,
 }
 
 impl Song {
@@ -53,16 +54,17 @@ impl Song {
     ) -> Self {
         let (mut producer, pcm) = RingBuffer::new(capacity);
         let ffmpeg = ffmpeg.to_owned();
-        let cancel = cancel.clone();
+        let cancel = cancel.child_token();
+        let task_cancel = cancel.clone();
         let task = tokio::spawn(async move {
             let input = match input {
                 Some(input) => input,
                 None => tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::cancelled()),
+                    _ = task_cancel.cancelled() => return Err(Error::cancelled()),
                     input = decode::local_input(&request.path) => input?,
                 },
             };
-            if cancel.is_cancelled() {
+            if task_cancel.is_cancelled() {
                 return Err(Error::cancelled());
             }
             let mut child = decode::decoder(&ffmpeg, input, &request, format)
@@ -77,22 +79,37 @@ impl Song {
                     )
                 })?;
             let (_sender, mut errors) = oneshot::channel();
-            decode::feed(
+            let result = decode::feed(
                 &mut child,
                 &mut producer,
                 format,
                 &request.session,
                 &mut errors,
-                &cancel,
+                &task_cancel,
             )
-            .await
+            .await;
+            decode::report_missing_input(result, &request.path).await
         });
         Self {
             pcm,
             frames: 0,
             task: Some(task),
             outcome: None,
+            cancel,
         }
+    }
+
+    async fn discard(mut self) {
+        self.cancel.cancel();
+        self.join().await;
+    }
+
+    fn missing(&self) -> bool {
+        self.outcome.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_err_and(|err| err.code == "PLAYBACK_MISSING")
+        })
     }
 
     async fn join(&mut self) {
@@ -279,6 +296,11 @@ impl Writer<'_> {
     }
 }
 
+struct Upcoming {
+    index: usize,
+    song: Song,
+}
+
 struct Queue<'a> {
     ffmpeg: &'a str,
     request: &'a Request,
@@ -288,7 +310,7 @@ struct Queue<'a> {
     analysis_frames: usize,
     capacity: usize,
     current: Song,
-    upcoming: Option<Song>,
+    upcoming: Option<Upcoming>,
     cancel: CancellationToken,
 }
 
@@ -331,34 +353,79 @@ impl<'a> Queue<'a> {
             upcoming: None,
             cancel: token.clone(),
         };
-        queue.upcoming = queue.spawn(sequence.index + 1, None, 0.0);
+        queue.upcoming = queue.prefetch(sequence.index + 1);
         queue
     }
 
-    fn spawn(&self, index: usize, input: Option<OsString>, start: f64) -> Option<Song> {
+    fn prefetch(&self, index: usize) -> Option<Upcoming> {
         let path = self.sequence.paths.get(index)?.clone();
-        Some(Song::spawn(
-            self.ffmpeg,
-            decoder_request(path, start, self.request.filter.clone()),
-            input,
-            self.format,
-            self.capacity,
-            &self.cancel,
-        ))
+        Some(Upcoming {
+            index,
+            song: Song::spawn(
+                self.ffmpeg,
+                decoder_request(path, 0.0, self.request.filter.clone()),
+                None,
+                self.format,
+                self.capacity,
+                &self.cancel,
+            ),
+        })
     }
 
     async fn shutdown(&mut self) {
         self.cancel.cancel();
         self.current.join().await;
         if let Some(mut next) = self.upcoming.take() {
-            next.join().await;
+            next.song.join().await;
         }
     }
 
+    async fn transition_overlap(
+        &mut self,
+        available: usize,
+        writer: &mut Writer<'_>,
+    ) -> Result<usize> {
+        while let Some(next) = &self.upcoming {
+            writer.check_cancelled()?;
+            let index = next.index;
+            let path = &self.sequence.paths[index];
+            // Publish the candidate before checking its path, so resume can
+            // validate it even if the producer is still preparing the fade.
+            writer.session.prepare_track(index);
+            let overlap = if decode::path_missing(path).await {
+                0
+            } else {
+                self.overlap(available, writer).await?
+            };
+            // The decoder may already have this track in memory. Check again
+            // after waiting for the fade so a removed file gets no boundary.
+            let missing = decode::path_missing(path).await;
+            let next = self
+                .upcoming
+                .as_mut()
+                .expect("the prefetched track is still owned");
+            next.song.poll().await;
+            if !missing && !next.song.missing() {
+                return Ok(overlap);
+            }
+            let next = self
+                .upcoming
+                .take()
+                .expect("the prefetched track is still owned");
+            writer.session.discard_prepared_track(index);
+            next.song.discard().await;
+            // A file restored after its decoder failed can still play in its slot.
+            self.upcoming = self.prefetch(index + usize::from(missing));
+        }
+        Ok(0)
+    }
+
     async fn overlap(&mut self, available: usize, writer: &mut Writer<'_>) -> Result<usize> {
-        let Some(next) = &mut self.upcoming else {
-            return Ok(0);
-        };
+        let next = &mut self
+            .upcoming
+            .as_mut()
+            .expect("a prefetched track is ready to check")
+            .song;
         let wanted = available
             .min(self.fade)
             .min((self.current.frames + available) / 2);
@@ -413,6 +480,12 @@ impl<'a> Queue<'a> {
         }
     }
 
+    fn promote_upcoming(&mut self) -> Option<Song> {
+        let next = self.upcoming.take()?;
+        self.upcoming = self.prefetch(next.index + 1);
+        Some(next.song)
+    }
+
     async fn drain(&mut self, writer: &mut Writer<'_>) -> Result<()> {
         let channels = self.format.channels;
         let mut outgoing = Vec::new();
@@ -432,6 +505,25 @@ impl<'a> Queue<'a> {
                     0
                 };
             let count = available.saturating_sub(reserve).min(BLOCK_FRAMES);
+            if !marked
+                && index != self.sequence.index
+                && (count > 0 || done)
+                && (self.current.missing()
+                    || decode::path_missing(&self.sequence.paths[index]).await)
+            {
+                // A gapless successor can disappear while the outgoing tail is
+                // written. Until its first marker, it has not entered playback.
+                writer.session.discard_prepared_track(index);
+                self.current.cancel.cancel();
+                self.current.join().await;
+                let Some(next) = self.upcoming.as_ref() else {
+                    return Ok(());
+                };
+                index = next.index;
+                writer.session.prepare_track(index);
+                self.current = self.promote_upcoming().expect("a successor was checked");
+                continue;
+            }
             if count > 0 {
                 if !marked {
                     writer.mark(index, 0).await?;
@@ -445,7 +537,11 @@ impl<'a> Queue<'a> {
                 writer.wait().await?;
                 continue;
             }
-            if self.current.frames + available == 0 && matches!(self.current.outcome, Some(Ok(())))
+            let starting_at_offset =
+                index == self.sequence.index && self.request.session.start > 0.0;
+            if !starting_at_offset
+                && self.current.frames + available == 0
+                && matches!(self.current.outcome, Some(Ok(())))
             {
                 return Err(Error::new(
                     "PLAYBACK_DECODE",
@@ -453,7 +549,7 @@ impl<'a> Queue<'a> {
                 ));
             }
 
-            let overlap = self.overlap(available, writer).await?;
+            let overlap = self.transition_overlap(available, writer).await?;
             let plain = available - overlap;
             if !marked && available > 0 {
                 writer.mark(index, 0).await?;
@@ -468,20 +564,18 @@ impl<'a> Queue<'a> {
             let Some(next) = &mut self.upcoming else {
                 return Ok(());
             };
-            index += 1;
+            index = next.index;
             if overlap > 0 {
                 self.current.take(overlap, channels, &mut outgoing);
-                next.take(overlap, channels, &mut incoming);
+                next.song.take(overlap, channels, &mut incoming);
                 mix_overlap(&mut outgoing, &incoming, channels);
                 writer.mark(index, overlap / 2).await?;
                 writer.write(&outgoing).await?;
             }
-            self.current = self
-                .upcoming
-                .take()
-                .expect("the next decoder remains owned across awaits");
             // At most the current track and its immediate successor are decoded.
-            self.upcoming = self.spawn(index + 1, None, 0.0);
+            self.current = self
+                .promote_upcoming()
+                .expect("the next decoder is still owned");
             marked = overlap > 0;
         }
     }
@@ -690,17 +784,26 @@ mod tests {
         if smart && let Some(next) = &mut queue.upcoming {
             // These fixtures fit entirely in the decoder ring. Prime analysis
             // before rendering so the test is independent of process startup.
-            timeout(Duration::from_secs(5), next.join())
+            timeout(Duration::from_secs(5), next.song.join())
                 .await
                 .expect("fixture prefetched");
         }
+        collect_audio(queue, capacity).await
+    }
+
+    async fn collect_audio(
+        mut queue: Queue<'_>,
+        capacity: usize,
+    ) -> Result<(Result<()>, Vec<f32>, Vec<Marker>)> {
+        let session = queue.request.session.clone();
+        let cancel = queue.cancel.clone();
         let (mut producer, mut pcm) = RingBuffer::new(capacity);
         let (mut markers, mut boundaries) = RingBuffer::new(8);
         let mut writer = Writer {
             pcm: &mut producer,
             markers: &mut markers,
-            session: &request.session,
-            format,
+            session: &session,
+            format: queue.format,
             written: 0,
             cancel: &cancel,
             handoffs: None,
@@ -1034,7 +1137,7 @@ mod tests {
             // the CI machine can start the second decoder.
             timeout(
                 Duration::from_secs(5),
-                queue.upcoming.as_mut().expect("a second track").join(),
+                queue.upcoming.as_mut().expect("a second track").song.join(),
             )
             .await
             .expect("short fixture decoded");
@@ -1170,13 +1273,301 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_next_track_preserves_outgoing_audio_and_reports_error() -> Result<()> {
+    async fn missing_final_track_preserves_outgoing_audio_and_finishes() -> Result<()> {
         let frames = RATE as usize;
         let (result, audio, markers) = render(&vec![16384; frames], None, 1).await?;
-        assert!(result.is_err_and(|error| error.code == "PLAYBACK_IO"));
+        result?;
         assert_eq!(markers.len(), 1);
         assert_eq!(audio.len(), frames);
         assert!(audio.iter().all(|&sample| sample == 0.5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_prefetch_is_skipped_without_renumbering_the_remaining_tracks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths: Arc<[PathBuf]> = (0..5)
+            .map(|index| directory.path().join(format!("{index}.wav")))
+            .collect();
+        let frames = RATE as usize;
+        write_wav(&paths[0], &vec![4096; frames])?;
+        write_wav(&paths[3], &vec![8192; frames])?;
+        write_wav(&paths[4], &vec![2048; frames])?;
+
+        for (fade_seconds, smart) in [(0, false), (1, false), (1, true)] {
+            let prefetched_frames = frames / 4;
+            write_wav(&paths[1], &vec![24576; prefetched_frames])?;
+            let sequence = Sequence {
+                paths: paths.clone(),
+                index: 0,
+                fade_seconds,
+                smart,
+                handoffs: None,
+            };
+            let request = decoder_request(paths[0].clone(), 0.0, None);
+            let format = Format {
+                sample_rate: RATE,
+                channels: 1,
+            };
+            let mut queue = Queue::new(
+                "ffmpeg",
+                decode::local_input(&paths[0]).await?,
+                &request,
+                &sequence,
+                format,
+                CancellationToken::new(),
+            );
+            let prefetched = &mut queue.upcoming.as_mut().unwrap().song;
+            timeout(Duration::from_secs(5), prefetched.join())
+                .await
+                .expect("fixture decoded");
+            assert_eq!(prefetched.available(1), prefetched_frames);
+            std::fs::remove_file(&paths[1])?;
+
+            let (result, audio, markers) = collect_audio(queue, frames * 3).await?;
+            result?;
+            assert_eq!(
+                markers
+                    .iter()
+                    .map(|marker| marker.index)
+                    .collect::<Vec<_>>(),
+                [0, 3, 4]
+            );
+            assert!(
+                audio.iter().all(|&sample| sample < 0.5),
+                "deleted prefetched audio played"
+            );
+            if fade_seconds == 0 {
+                assert_eq!(
+                    audio,
+                    [
+                        vec![0.125; frames],
+                        vec![0.25; frames],
+                        vec![0.0625; frames]
+                    ]
+                    .concat()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_paused_playback(
+        paths: Arc<[PathBuf]>,
+        (fade_seconds, smart): (u8, bool),
+        capacity: usize,
+    ) -> Result<(crate::Playback, Vec<usize>)> {
+        use crate::{Playback, PlaybackQueue, QueuePosition};
+
+        let sequence = Sequence {
+            paths: paths.clone(),
+            index: 0,
+            fade_seconds,
+            smart,
+            handoffs: None,
+        };
+        let mut request = decoder_request(paths[0].clone(), 0.0, None);
+        let session = Arc::get_mut(&mut request.session).unwrap();
+        session.queue_start = Some(QueuePosition {
+            queue: Arc::new(PlaybackQueue::new(paths.clone())),
+            index: 0,
+        });
+        session.initial_index = 0;
+        session.paused.store(true, Ordering::Relaxed);
+        session.sample_rate.store(RATE, Ordering::Relaxed);
+        session.publish_position(0, 120);
+
+        let queue = Queue::new(
+            "ffmpeg",
+            decode::local_input(&paths[0]).await?,
+            &request,
+            &sequence,
+            Format {
+                sample_rate: RATE,
+                channels: 1,
+            },
+            CancellationToken::new(),
+        );
+        let (result, _, markers) = collect_audio(queue, capacity).await?;
+        result?;
+
+        let mut playback = Playback::new("ffmpeg".into());
+        playback.current = Some(request.session);
+        Ok((
+            playback,
+            markers.into_iter().map(|marker| marker.index).collect(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn paused_buffer_rebuilds_if_a_prepared_track_disappears() -> Result<()> {
+        use crate::PlaybackStatus;
+
+        let directory = tempfile::tempdir()?;
+        let paths: Arc<[PathBuf]> = (0..4)
+            .map(|index| directory.path().join(format!("{index}.wav")))
+            .collect();
+        let frames = RATE as usize / 8;
+        write_wav(&paths[0], &vec![4096; frames])?;
+        write_wav(&paths[3], &vec![8192; frames])?;
+
+        for transition in [(0, false), (1, false), (1, true)] {
+            let upcoming_audio = vec![16384; frames];
+            write_wav(&paths[1], &upcoming_audio)?;
+            let (playback, indices) =
+                prepare_paused_playback(paths.clone(), transition, frames * 3).await?;
+            assert_eq!(indices, [0, 1, 3]);
+            let before = playback.snapshot();
+            assert_eq!(before.status, PlaybackStatus::Paused);
+            assert!(
+                !playback.resume_needs_rebuffer(),
+                "an already skipped path is harmless"
+            );
+
+            std::fs::remove_file(&paths[1])?;
+            assert!(
+                playback.resume_needs_rebuffer(),
+                "the deleted track is still in the buffer"
+            );
+            assert_eq!(playback.snapshot(), before);
+            write_wav(&paths[1], &upcoming_audio)?;
+            assert!(
+                !playback.resume_needs_rebuffer(),
+                "the file was restored to its position"
+            );
+
+            std::fs::remove_file(&paths[1])?;
+            playback.current.as_ref().unwrap().publish_position(1, 120);
+            assert!(
+                !playback.resume_needs_rebuffer(),
+                "the track had already started"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_buffer_rebuilds_when_a_skipped_track_returns_before_buffered_tracks()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths: Arc<[PathBuf]> = (0..4)
+            .map(|index| directory.path().join(format!("{index}.wav")))
+            .collect();
+        let frames = RATE as usize / 8;
+        write_wav(&paths[0], &vec![4096; frames])?;
+        write_wav(&paths[3], &vec![8192; frames])?;
+
+        for transition in [(0, false), (1, false), (1, true)] {
+            write_wav(&paths[2], &vec![24576; frames])?;
+            let (playback, indices) =
+                prepare_paused_playback(paths.clone(), transition, frames * 3).await?;
+            assert_eq!(indices, [0, 2, 3]);
+            assert!(!playback.resume_needs_rebuffer());
+            let paused = playback.snapshot();
+
+            write_wav(&paths[1], &vec![16384; frames])?;
+            assert!(
+                playback.resume_needs_rebuffer(),
+                "restore must invalidate the old order for {transition:?}"
+            );
+            std::fs::remove_file(&paths[2])?;
+            assert_eq!(playback.snapshot(), paused);
+
+            let (result, audio, markers) = render_paths_at(
+                paths.clone(),
+                transition,
+                frames * 3,
+                paused.position,
+                decode::SeekMode::Input,
+            )
+            .await?;
+            result?;
+            assert_eq!(
+                markers
+                    .iter()
+                    .map(|marker| marker.index)
+                    .collect::<Vec<_>>(),
+                [0, 1, 3]
+            );
+            if transition.0 == 0 {
+                assert_eq!(
+                    audio,
+                    [
+                        vec![0.125; frames - 120],
+                        vec![0.5; frames],
+                        vec![0.25; frames]
+                    ]
+                    .concat()
+                );
+            }
+            playback.current.as_ref().unwrap().publish_position(3, 120);
+            assert!(
+                !playback.resume_needs_rebuffer(),
+                "restoring a track behind the cursor must not rewind playback"
+            );
+            std::fs::remove_file(&paths[1])?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paused_buffer_rebuilds_when_the_skipped_final_track_returns() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths: Arc<[PathBuf]> = [
+            directory.path().join("first.wav"),
+            directory.path().join("last.wav"),
+        ]
+        .into();
+        let frames = RATE as usize / 8;
+        write_wav(&paths[0], &vec![4096; frames])?;
+        let (playback, indices) =
+            prepare_paused_playback(paths.clone(), (0, false), frames).await?;
+        assert_eq!(indices, [0]);
+        assert!(!playback.resume_needs_rebuffer());
+
+        write_wav(&paths[1], &vec![8192; frames])?;
+        assert!(playback.resume_needs_rebuffer());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebuilding_at_the_exact_track_end_continues_to_the_next_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.wav");
+        let missing = directory.path().join("deleted.wav");
+        let following = directory.path().join("following.wav");
+        let frames = RATE as usize / 8;
+        write_wav(&first, &vec![4096; frames])?;
+        write_wav(&following, &vec![8192; frames])?;
+
+        let (result, audio, markers) = render_paths_at(
+            vec![first, missing, following].into(),
+            (1, false),
+            frames,
+            frames as f64 / f64::from(RATE),
+            decode::SeekMode::Input,
+        )
+        .await?;
+        result?;
+        assert_eq!(audio, vec![0.25; frames]);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].index, 2);
+        assert_eq!(markers[0].at, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_successor_still_reports_a_decode_failure() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.wav");
+        let corrupt = directory.path().join("corrupt.wav");
+        let frames = RATE as usize;
+        write_wav(&first, &vec![16384; frames])?;
+        std::fs::write(&corrupt, b"not audio")?;
+        let (result, audio, markers) = render_paths(vec![first, corrupt].into(), 1, frames).await?;
+        assert!(result.is_err_and(|error| error.code == "PLAYBACK_DECODE"));
+        assert_eq!(markers.len(), 1);
+        assert_eq!(audio, vec![0.5; frames]);
         Ok(())
     }
 

@@ -6,7 +6,7 @@ mod sequence;
 mod smart;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -43,6 +43,10 @@ pub struct PlaybackSnapshot {
     pub position: f64,
     pub error: Option<String>,
     pub track_index: Option<usize>,
+}
+
+pub fn track_file_missing(path: &Path) -> bool {
+    decode::missing_file(&std::fs::metadata(path))
 }
 
 /// A queue and the furthest entry reached by any of its playback sessions.
@@ -144,6 +148,13 @@ pub struct TrackHandoff {
     pub played_at: Instant,
 }
 
+#[derive(Clone, Default)]
+struct PreparedTracks {
+    indices: Vec<usize>,
+    // Retain the end of the prepared range even when its last files were missing.
+    considered_through: Option<usize>,
+}
+
 struct Session {
     start: f64,
     paused: AtomicBool,
@@ -156,9 +167,10 @@ struct Session {
     queue_frames_played: AtomicU64,
     track_index: AtomicUsize,
     clock_sequence: AtomicUsize,
+    prepared_tracks: Mutex<PreparedTracks>,
     initial_index: usize,
     queue_start: Option<QueuePosition>,
-    error: OnceLock<String>,
+    error: OnceLock<Error>,
 }
 
 impl Session {
@@ -175,6 +187,7 @@ impl Session {
             queue_frames_played: AtomicU64::new(0),
             track_index: AtomicUsize::new(usize::MAX),
             clock_sequence: AtomicUsize::new(0),
+            prepared_tracks: Mutex::default(),
             initial_index: usize::MAX,
             queue_start: None,
             error: OnceLock::new(),
@@ -203,8 +216,54 @@ impl Session {
         }
     }
 
+    fn prepare_track(&self, index: usize) {
+        let current = self.track_index.load(Ordering::Acquire);
+        let mut prepared = self.prepared_tracks.lock().unwrap();
+        if current != usize::MAX {
+            prepared.indices.retain(|&entry| entry > current);
+        }
+        if prepared.indices.last() != Some(&index) {
+            prepared.indices.push(index);
+        }
+        prepared.considered_through = Some(index);
+    }
+
+    fn discard_prepared_track(&self, index: usize) {
+        self.prepared_tracks
+            .lock()
+            .unwrap()
+            .indices
+            .retain(|&entry| entry != index);
+    }
+
+    fn prepared_tracks_changed(&self) -> bool {
+        let Some(start) = &self.queue_start else {
+            return false;
+        };
+        let prepared = self.prepared_tracks.lock().unwrap().clone();
+        let Some(last) = prepared.considered_through else {
+            return false;
+        };
+        let (index, _) = self.position_frames();
+        let current = if index == usize::MAX {
+            start.index
+        } else {
+            index
+        };
+        let mut planned = prepared
+            .indices
+            .into_iter()
+            .skip_while(|&entry| entry <= current)
+            .peekable();
+        (current + 1..=last).any(|entry| {
+            let was_prepared = planned.next_if_eq(&entry).is_some();
+            let available = !track_file_missing(&start.queue.paths[entry]);
+            was_prepared != available
+        })
+    }
+
     fn snapshot(&self) -> PlaybackSnapshot {
-        let error = self.error.get().cloned();
+        let error = self.error.get().map(|error| error.message.clone());
         let status = if error.is_some() {
             PlaybackStatus::Failed
         } else if self.drained.load(Ordering::Acquire) {
@@ -388,7 +447,7 @@ impl Playback {
                 },
                 false,
             );
-            let _ = session.error.set(error.message.clone());
+            let _ = session.error.set(error.clone());
             self.current = Some(Arc::new(session));
         }
         result
@@ -426,6 +485,13 @@ impl Playback {
         }
     }
 
+    /// Check whether unplayed transitions still reflect the available files.
+    pub fn resume_needs_rebuffer(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|session| session.prepared_tracks_changed())
+    }
+
     pub fn set_volume(&mut self, volume: u8) {
         self.volume.store(volume.min(100), Ordering::Relaxed);
     }
@@ -449,6 +515,13 @@ impl Playback {
             },
             |session| session.snapshot(),
         )
+    }
+
+    pub fn failed_missing_file(&self) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|session| session.error.get())
+            .is_some_and(|error| error.code == "PLAYBACK_MISSING")
     }
 
     pub fn subscribe_handoffs(&mut self) -> mpsc::UnboundedReceiver<TrackHandoff> {
@@ -516,7 +589,7 @@ async fn run_worker(
             result = &mut playback => result,
         };
         if let Err(error) = result {
-            let _ = session.error.set(error.message);
+            let _ = session.error.set(error);
         }
     }
 }
