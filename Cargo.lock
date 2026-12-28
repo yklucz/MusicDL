@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "musicdl"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "async-trait",
  "clap",
@@ -1649,6 +1649,16 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "musicdl-bundle"
+version = "1.0.0"
+dependencies = [
+ "semver",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -1751,6 +1761,7 @@ name = "musicdl-setup"
 version = "1.0.0"
 dependencies = [
  "flate2",
+ "musicdl-bundle",
  "musicdl-core",
  "reqwest 0.13.5",
  "semver",

@@ -131,6 +131,7 @@ target/
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/release.yml
+!/.github/workflows/windows-offline.yml
 /docs/
 /scripts/
 /rust/app-cases/

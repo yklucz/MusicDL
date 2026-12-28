@@ -3,7 +3,8 @@ use crate::{
     common::{self, Context, fail, suffix, text},
     launcher,
 };
-use musicdl_core::error::Result;
+use musicdl_bundle::{self as bundle, WindowsArch};
+use musicdl_core::{error::Result, safety::hash_file};
 use std::{
     ffi::OsString,
     fs, io,
@@ -41,7 +42,7 @@ pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary
     let deno = ensure_deno(&context)?;
     let media_bin = ensure_environment(&context)?;
     let executable = std::env::current_exe()?;
-    run_doctor(&context, &executable, &deno, &media_bin)?;
+    run_doctor(&context, &executable, &deno, &media_bin, false)?;
     if context.readonly() {
         println!("MusicDL dependency check passed.");
         return Ok(Summary {
@@ -52,20 +53,107 @@ pub fn run(options: Options, release: Option<semver::Version>) -> Result<Summary
         });
     }
     let command = launcher::install(&context, &executable, &media_bin)?;
-    println!("MusicDL installed successfully at {}", command.display());
-    println!("Doctor passed. Open a new terminal and run musicdl.");
+    let summary = report_success(&context, command);
     if context.release.is_some() {
         println!(
             "Optional Discord presence: add your public Application ID in F4 Settings. \
              See https://github.com/yklucz/MusicDL#discord-presence."
         );
     }
-    Ok(Summary {
+    Ok(summary)
+}
+
+fn report_success(context: &Context, command: PathBuf) -> Summary {
+    println!("MusicDL installed successfully at {}", command.display());
+    println!("Doctor passed. Open a new terminal and run musicdl.");
+    Summary {
         checked: true,
         installed: true,
         command: Some(command),
-        bin_dir: context.bin,
-    })
+        bin_dir: context.bin.clone(),
+    }
+}
+
+pub(crate) fn bundled_binary(root: &Path, version: &semver::Version) -> PathBuf {
+    root.join(".tools/musicdl/bundles")
+        .join(version.to_string())
+        .join(bundle::APP)
+}
+
+pub(crate) fn run_bundle(options: Options, version: semver::Version) -> Result<Summary> {
+    let context = Context::new(options, Some(version.clone()))?;
+    if context.platform != "windows" {
+        return Err(fail("This offline bundle requires Windows."));
+    }
+    let arch = match context.arch.as_str() {
+        "x86_64" => WindowsArch::X64,
+        "aarch64" => WindowsArch::Arm64,
+        _ => return Err(fail("This offline bundle requires Windows x64 or ARM64.")),
+    };
+    let source = std::env::current_exe()?;
+    let source = source
+        .parent()
+        .ok_or_else(|| fail("Missing Windows bundle directory."))?;
+    let base = context.options.root.join(".tools");
+    require_owned_directory(&base)?;
+    let _lock = installation_lock(&base, false)?;
+    launcher::prepare(&context)?;
+    let bundles = context.managed().join("bundles");
+    require_owned_directory(&bundles)?;
+    let executable = bundled_binary(&context.options.root, &version);
+    let destination = bundles.join(version.to_string());
+    let stage = tempfile::tempdir_in(&bundles)?;
+    copy_bundle(source, stage.path(), arch)?;
+    check_bundle(&context, stage.path())?;
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.is_dir() && same_bundle(stage.path(), &destination, arch)? => {}
+        Ok(_) => {
+            return Err(fail(
+                "A different bundle for this MusicDL version is already installed.",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::rename(stage.path(), &destination)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let command = launcher::activate(&context, &executable, &destination.join("tools"))?;
+    Ok(report_success(&context, command))
+}
+
+fn copy_bundle(source: &Path, destination: &Path, arch: WindowsArch) -> Result<()> {
+    let names = bundle::files(source, arch)?;
+    fs::create_dir(destination.join("tools"))?;
+    for name in names {
+        let target = destination.join(&name);
+        fs::create_dir_all(target.parent().expect("bundle file has a parent"))?;
+        fs::copy(source.join(name), target)?;
+    }
+    Ok(())
+}
+
+fn same_bundle(left: &Path, right: &Path, arch: WindowsArch) -> Result<bool> {
+    let names = bundle::files(left, arch)?;
+    if names != bundle::files(right, arch)? {
+        return Ok(false);
+    }
+    for name in names {
+        if hash_file(left.join(&name))? != hash_file(right.join(&name))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn check_bundle(context: &Context, directory: &Path) -> Result<()> {
+    let bin = directory.join("tools");
+    run_doctor(
+        context,
+        &directory.join(bundle::APP),
+        &bin.join("deno.exe"),
+        &bin,
+        true,
+    )
 }
 
 pub(crate) fn installation_lock(tools: &Path, shared: bool) -> Result<fs::File> {
@@ -450,10 +538,20 @@ fn ensure_environment(context: &Context) -> Result<PathBuf> {
     Ok(media_bin)
 }
 
-fn run_doctor(context: &Context, executable: &Path, deno: &Path, media_bin: &Path) -> Result<()> {
+fn run_doctor(
+    context: &Context,
+    executable: &Path,
+    deno: &Path,
+    media_bin: &Path,
+    bundled: bool,
+) -> Result<()> {
     let isolated = tempfile::tempdir()?;
     let mut config = musicdl_core::settings::defaults(isolated.path());
     config.tools.ytdlp = text(&media_bin.join(suffix("yt-dlp")))?.into();
+    if bundled {
+        config.tools.ffmpeg = text(&media_bin.join(suffix("ffmpeg")))?.into();
+        config.tools.ffprobe = text(&media_bin.join(suffix("ffprobe")))?.into();
+    }
     fs::write(
         isolated.path().join("config.json"),
         serde_json::to_vec(&config)?,

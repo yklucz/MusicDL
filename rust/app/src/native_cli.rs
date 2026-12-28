@@ -121,6 +121,7 @@ pub fn cli() -> Command {
             .arg(flag("purge").help("Require confirmation to delete MusicDL data and uninstall")))
         .subcommand(command("setup").about("Install/check the isolated media tools and register MusicDL")
             .arg(flag("check")).arg(flag("dry-run")).arg(flag("no-system"))
+            .arg(flag("bundled").hide(true).requires("release").conflicts_with_all(["check", "dry-run"]))
             .arg(flag("release").conflicts_with("root")).arg(value("root")))
         .after_help("Examples:\n  musicdl 'https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID'\n  musicdl download 'URL' --single\n  musicdl download 'PLAYLIST_URL' --playlist --yes --local-playlist\n  musicdl library import ~/Music\n  musicdl export /Volumes/SDCARD --device canary3ds --playlist Favorites\n\nMusicDL matches Spotify recordings against YouTube.\nQuote URLs containing &. No DRM or authentication restrictions are bypassed.")
 }

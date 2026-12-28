@@ -159,16 +159,9 @@ pub(crate) fn release_binary(root: &Path, version: &semver::Version) -> PathBuf 
         .join(suffix(&format!("musicdl-{version}")))
 }
 
-pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<PathBuf> {
+pub(crate) fn prepare(context: &Context) -> Result<()> {
     preflight(context)?;
     let managed = context.managed();
-    let executable = match &context.release {
-        Some(version) => release_binary(&context.options.root, version),
-        None => managed.join("bin").join(suffix("musicdl")),
-    };
-    let target = command_path(context);
-    let mut content = launcher_text(context, &executable, media_bin)?;
-    let updates = posix_profiles(context)?;
     if !managed.exists() {
         fs::create_dir(&managed)?;
         let owner_file = managed.join("owner.json");
@@ -177,6 +170,15 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
             return Err(error);
         }
     }
+    Ok(())
+}
+
+pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<PathBuf> {
+    prepare(context)?;
+    let executable = match &context.release {
+        Some(version) => release_binary(&context.options.root, version),
+        None => context.managed().join("bin").join(suffix("musicdl")),
+    };
     if fs::symlink_metadata(&executable)
         .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
     {
@@ -200,6 +202,13 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
         }
         Err(error) => return Err(error.into()),
     }
+    activate(context, &executable, media_bin)
+}
+
+pub(crate) fn activate(context: &Context, executable: &Path, media_bin: &Path) -> Result<PathBuf> {
+    let target = command_path(context);
+    let content = launcher_text(context, executable, media_bin)?;
+    let updates = posix_profiles(context)?;
     if std::env::var_os("MUSICDL_SKIP_PATH").is_none() {
         if context.platform == "windows" {
             update_windows_path(context)?;
@@ -215,11 +224,12 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
         } else {
             "sh"
         };
+        let managed = context.managed();
         let forward = managed
             .join("bin")
             .join(format!("launch-{version}.{extension}"));
         write_launcher(&forward, &content)?;
-        content = stable_launcher(context)?;
+        write_command(&target, &stable_launcher(context)?)?;
         let current = managed.join("current");
         let newline = if context.platform == "windows" {
             "\r\n"
@@ -230,14 +240,19 @@ pub fn install(context: &Context, source: &Path, media_bin: &Path) -> Result<Pat
         if read_owned_file(&current)?.as_deref() != Some(selected.as_str()) {
             atomic_write(&current, selected.as_bytes(), 0o600)?;
         }
-    }
-    // Preflight also permits the old owned symlink. Replace the link itself.
-    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        atomic_write(&target, content.as_bytes(), 0o755)?;
     } else {
-        write_launcher(&target, &content)?;
+        write_command(&target, &content)?;
     }
     Ok(target)
+}
+
+fn write_command(target: &Path, content: &str) -> Result<()> {
+    // Preflight also permits the old owned symlink. Replace the link itself.
+    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        atomic_write(target, content.as_bytes(), 0o755)
+    } else {
+        write_launcher(target, content)
+    }
 }
 
 fn write_launcher(target: &Path, content: &str) -> Result<()> {
@@ -256,8 +271,25 @@ fn stable_launcher(context: &Context) -> Result<String> {
         let current = text(&current)?.replace('%', "%%");
         let bin = text(&bin)?.replace('%', "%%");
         let command_dir = text(&context.bin)?.replace('%', "%%");
+        // Validate the first line through delayed expansion. Interpolating an
+        // unchecked pointer through percent expansion can change batch syntax.
+        let validate = concat!(
+            "setlocal EnableDelayedExpansion\r\n",
+            "set \"_MUSICDL_REST=!_MUSICDL_RELEASE!\"\r\n",
+            "for %%D in (0 1 2 3 4 5 6 7 8 9 .) do set \"_MUSICDL_REST=!_MUSICDL_REST:%%D=!\"\r\n",
+            "if defined _MUSICDL_REST goto unreadable\r\n",
+            "set \"_MUSICDL_VALID=\"\r\n",
+            "for /f \"tokens=1-4 delims=.\" %%a in (\"!_MUSICDL_RELEASE!\") do (\r\n",
+            "  if not \"%%d\"==\"\" goto unreadable\r\n",
+            "  if \"%%c\"==\"\" goto unreadable\r\n",
+            "  if not \"%%a.%%b.%%c\"==\"!_MUSICDL_RELEASE!\" goto unreadable\r\n",
+            "  set \"_MUSICDL_VALID=1\"\r\n",
+            ")\r\n",
+            "if not defined _MUSICDL_VALID goto unreadable\r\n",
+            "endlocal\r\n",
+        );
         return Ok(format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nfindstr /r /x \"[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*\" \"{current}\" >nul || goto unreadable\r\nset /p \"_MUSICDL_RELEASE=\"<\"{current}\"\r\nset \"MUSICDL_BIN_DIR={command_dir}\"\r\n\"{bin}\\launch-%_MUSICDL_RELEASE%.cmd\" %*\r\n:unreadable\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b 1\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nfor /f \"tokens=2 delims=:\" %%p in ('chcp') do set \"_MUSICDL_CODEPAGE=%%p\"\r\nchcp 65001 >nul\r\n{marker}\r\nset \"_MUSICDL_RELEASE=\"\r\nset /p \"_MUSICDL_RELEASE=\"<\"{current}\"\r\nif not defined _MUSICDL_RELEASE goto unreadable\r\n{validate}set \"MUSICDL_BIN_DIR={command_dir}\"\r\n\"{bin}\\launch-%_MUSICDL_RELEASE%.cmd\" %*\r\n:unreadable\r\nif defined _MUSICDL_CODEPAGE chcp %_MUSICDL_CODEPAGE% >nul\r\nexit /b 1\r\n"
         ));
     }
     let current = sh_quote(text(&current)?);

@@ -3,6 +3,7 @@ resolver = "3"
 default-members = ["rust/app"]
 members = [
   "rust/app",
+  "rust/musicdl-bundle",
   "rust/musicdl-core",
   "rust/musicdl-engine",
   "rust/musicdl-library",

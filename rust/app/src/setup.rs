@@ -4,6 +4,10 @@ use musicdl_setup::Options;
 use std::path::PathBuf;
 
 pub async fn run(matches: &ArgMatches) -> Result<()> {
+    if matches.get_flag("bundled") {
+        musicdl_setup::release::setup_bundle(env!("CARGO_PKG_VERSION")).await?;
+        return Ok(());
+    }
     let check = matches.get_flag("check");
     let dry_run = matches.get_flag("dry-run");
     let no_system = matches.get_flag("no-system");

@@ -1,0 +1,125 @@
+name: Windows offline installer
+
+on:
+  push:
+    branches: [codex/windows-offline-installer]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  payload:
+    name: Build payload (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --bin musicdl --target "${{ matrix.target }}"
+      - name: Assemble and verify the native tools
+        run: |
+          ./release/windows-payload.ps1 -Target "${{ matrix.target }}" -Binary "target/${{ matrix.target }}/release/musicdl.exe" -Output payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-payload-${{ matrix.arch }}
+          path: payload/
+          if-no-files-found: error
+          retention-days: 7
+
+  bundle:
+    name: Assemble one Windows installer
+    needs: payload
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-payload-*
+          path: payloads
+      - name: Build universal setup and legacy update assets
+        run: |
+          cargo build --locked --release -p musicdl-bundle --bin musicdl-bundle --target i686-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Could not build the setup executable.' }
+          $stub = './target/i686-pc-windows-msvc/release/musicdl-bundle.exe'
+          $x64 = 'payloads/windows-payload-x64'
+          $arm64 = 'payloads/windows-payload-arm64'
+          $version = & "./$x64/musicdl.exe" --version
+          if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          function New-Setup($Name, $X64, $Arm64, $Legacy) {
+            $file = "dist/$Name.exe"
+            & $stub pack $stub $version $file $X64 $Arm64
+            if ($LASTEXITCODE) { throw "Could not build $file." }
+            if ($Legacy -and (Get-Item -LiteralPath $file).Length -gt 256MB) {
+              throw "$file exceeds the v1.0.7 updater size limit."
+            }
+            $embeddedVersion = & "./$file" --version
+            if ($LASTEXITCODE -or $embeddedVersion -ne $version) { throw "Incorrect version in $file." }
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() | Set-Content -Encoding ascii "$file.sha256"
+          }
+          New-Setup 'MusicDL-Setup' $x64 $arm64 $false
+          New-Setup 'musicdl-x86_64-pc-windows-msvc' $x64 '-' $true
+          New-Setup 'musicdl-aarch64-pc-windows-msvc' '-' $arm64 $true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musicdl-windows-offline
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Verify install and v1.0.7 update (${{ matrix.arch }})
+    needs: bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: musicdl-windows-offline
+          path: dist
+      - name: Check fresh installation and replay v1.0.7 update against a local release
+        run: ./release/windows-smoke.ps1 -Artifacts dist -Target "${{ matrix.target }}" -BlockNetwork -ReplayUpdate

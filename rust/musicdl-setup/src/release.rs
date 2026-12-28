@@ -60,13 +60,37 @@ pub async fn setup(version: &str, check: bool, dry_run: bool, no_system: bool) -
     .map_err(|cause| error(cause.to_string()))?
 }
 
+pub async fn setup_bundle(version: &str) -> Result<Summary> {
+    if !cfg!(windows) {
+        return Err(error("This offline bundle requires Windows."));
+    }
+    let version = stable_version(version)?;
+    let root = install_root()?;
+    tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&root)?;
+        install::run_bundle(
+            Options {
+                root,
+                check: false,
+                dry_run: false,
+                no_system: true,
+            },
+            version,
+        )
+    })
+    .await
+    .map_err(|cause| error(cause.to_string()))?
+}
+
 pub(crate) fn installed(version: &Version) -> Result<bool> {
     let root = match fs::canonicalize(install_root()?) {
         Ok(root) => normal_path(root),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(cause) => return Err(cause.into()),
     };
-    Ok(normal_path(std::env::current_exe()?) == launcher::release_binary(&root, version))
+    let current = normal_path(std::env::current_exe()?);
+    Ok(current == launcher::release_binary(&root, version)
+        || (cfg!(windows) && current == install::bundled_binary(&root, version)))
 }
 
 pub fn session_lock(version: &str) -> Result<Option<fs::File>> {

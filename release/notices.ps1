@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Target,
-    [Parameter(Mandatory)][string]$Archive
+    [Parameter(Mandatory)][string]$Archive,
+    [string]$MediaNotices
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +45,9 @@ try {
     }
     $manifest | Sort-Object | Set-Content (Join-Path $stage 'DEPENDENCIES.tsv')
     Copy-Item LICENSE $stage
+    if ($MediaNotices) {
+        Copy-Item -LiteralPath $MediaNotices -Destination (Join-Path $stage 'Media tools') -Recurse
+    }
     Compress-Archive -Path "$stage/*" -DestinationPath $Archive
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
